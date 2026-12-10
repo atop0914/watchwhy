@@ -106,8 +106,13 @@ func render(w io.Writer, lim limits.Limits, scan procscan.Result) error {
 		// invisible either: a reader counting rows would otherwise think the
 		// table is the whole account.
 		p.printf("\n%d other process(es) of this uid hold no inotify descriptor\n", len(scan.Processes)-len(holders))
-	} else {
+	} else if scan.Complete() {
 		p.printf("\nno process of uid %d holds an inotify instance (%d processes read)\n", scan.UID, len(scan.Processes))
+	} else {
+		// With gaps, "no process holds one" is a claim we cannot make: the ones
+		// we could not read are exactly the ones that might be holding them.
+		p.printf("\nnone of the %d processes we could read holds an inotify descriptor; %d could not be read\n",
+			len(scan.Processes), len(scan.Gaps))
 	}
 	// Flush is the last chance to learn that the output did not fit: tabwriter
 	// only reports a write error here.

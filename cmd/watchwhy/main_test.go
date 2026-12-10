@@ -200,8 +200,15 @@ func TestRealRunMatchesTheRealKernel(t *testing.T) {
 		}
 		want := strings.TrimSpace(string(raw))
 		out, errOut, code := runWith(t)
-		if code != exitOK {
-			t.Fatalf("exit %d, want 0; stderr %q\n%s", code, errOut, out)
+		// Exit 3 is legitimate here: as a non-root user, fdinfo of a same-UID
+		// process can still be denied (a program that dropped dumpability, or one
+		// in another user namespace — GitHub's runner hits this). What must hold
+		// is that the report says so instead of quietly printing a smaller total.
+		if code != exitOK && code != exitIncomplete {
+			t.Fatalf("exit %d, want 0 or 3; stderr %q\n%s", code, errOut, out)
+		}
+		if code == exitIncomplete && !strings.Contains(out, "incomplete") {
+			t.Fatalf("exit 3 without an incomplete section:\n%s", out)
 		}
 		if !strings.Contains(out, want) {
 			t.Fatalf("report does not carry the kernel's own %s (%s):\n%s", name, want, out)
@@ -218,5 +225,31 @@ func TestRealRunMatchesTheRealKernel(t *testing.T) {
 	}
 	if !strings.Contains(out, "headroom") {
 		t.Fatalf("no headroom section:\n%s", out)
+	}
+}
+
+func TestNoHoldersWithGapsDoesNotClaimNothingIsHeld(t *testing.T) {
+	// The sentence "no process holds one" is only sayable when every process was
+	// read. With a gap, the unreadable process is exactly the candidate holder.
+	files := ledger()
+	delete(files, "proc/100/fd/4")
+	delete(files, "proc/100/fdinfo/4")
+	delete(files, "proc/101/fd/3")
+	delete(files, "proc/101/fdinfo/3")
+	files["proc/300/status"] = "Name:\tmystery\n" // no Uid line: unidentifiable
+	root := writeFixture(t, files)
+	out, _, code := runWith(t, "-uid", "4242",
+		"-proc", filepath.Join(root, "proc"), "-sys", filepath.Join(root, "sys"))
+	if code != exitIncomplete {
+		t.Fatalf("exit %d, want %d", code, exitIncomplete)
+	}
+	if strings.Contains(out, "no process of uid") {
+		t.Fatalf("claimed nothing is held while a process was unreadable:\n%s", out)
+	}
+	if !strings.Contains(out, "could not be read") {
+		t.Fatalf("no qualified sentence about the gaps:\n%s", out)
+	}
+	if !strings.Contains(out, "pid 300") {
+		t.Fatalf("the gap is not named:\n%s", out)
 	}
 }
