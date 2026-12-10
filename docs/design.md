@@ -70,6 +70,22 @@ inotify wd:1 ino:87460 sdev:4f mask:fff ignored_mask:0 fhandle-bytes:8 ...
 - `mask` / `ignored_mask` — the event mask, and the part the program has already
   removed.
 
+### 2.4 Same UID is not the same permission
+
+The first CI run of this project failed on its own output, and the output was
+right. As a non-root user on GitHub's runner (UID 1001), `open
+/proc/<pid>/fdinfo` was **denied for three processes of that same UID**:
+
+```
+incomplete
+  pid 1226 unreadable -> cannot read /proc/1226/fdinfo: permission denied
+```
+
+`/proc/<pid>/fdinfo` is gated by `PTRACE_MODE_READ`, which a same-UID reader does
+not automatically pass: a program that dropped dumpability, or one in a different
+user namespace, is unreadable even to its own account. So "I am the same user" is
+not a permission argument — and the tool must not print a total as if it were.
+
 ## 3. Decisions
 
 ### 3.1 Unknown is not zero, and neither is a guess
@@ -116,6 +132,14 @@ exit code 3. There is no path through this program where a partial scan exits 0.
 Every write goes through one `printer` that remembers the first error, and the
 `tabwriter` flush is checked. `watchwhy | head -1` must not print a truncated
 table and exit 0: CI would take half a table for the whole answer.
+
+### 3.7 A sentence may not outrun the evidence
+
+"No process of this UID holds an inotify descriptor" is only sayable when every
+process was read. With gaps the report says "none of the N processes we could
+read holds one; M could not be read", and the gaps are listed by PID and reason.
+The unreadable process is precisely the candidate holder, so the confident
+sentence is the one that lies.
 
 ## 4. What this tool refuses to do
 
