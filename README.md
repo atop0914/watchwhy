@@ -1,0 +1,84 @@
+# watchwhy
+
+> Explain why an inotify watch does not fit: which limit, whose UID, and who is already holding them.
+
+`inotify_add_watch` fails with `ENOSPC`. So does `inotify_init`. The advice you will
+find is `sysctl fs.inotify.max_user_watches=524288` — and on a container host that
+is often the wrong file, or the right file for the wrong UID, or the right file for
+the right UID while one build tool is holding a hundred thousand watches of its own.
+
+`watchwhy` answers the question the errno did not:
+
+```
+$ watchwhy
+inotify limits        /proc/sys/fs/inotify
+  max_user_watches    1048576
+  max_user_instances  8192
+  max_queued_events   16384
+
+subject uid         0
+  instances in use  2
+  watches in use    3
+
+headroom
+  instance  8190 left of 8192
+  watch     1048573 left of 1048576
+
+  pid  watches  instances  command
+  871  3        2          holder
+
+3 other process(es) of this uid hold no inotify descriptor
+```
+
+## What it tells you
+
+- **Which limit** is in play. There are three, and they are not interchangeable:
+  `max_user_watches` fails `add_watch` with `ENOSPC`, `max_user_instances` fails
+  `inotify_init` with `EMFILE`, and `max_queued_events` fails nothing at all — it
+  drops events and leaves one `IN_Q_OVERFLOW` behind.
+- **Whose limit it is.** The budget belongs to a UID, not to a process, not to a
+  container, not to a user namespace. Every process of that UID on the machine —
+  including the ones in containers, including the ones a `sudo` started — draws
+  from the same two counters.
+- **Who is holding them.** One line per process that actually holds a descriptor,
+  with its watch count and instance count, read from `/proc/<pid>/fdinfo/<fd>`.
+  Processes that hold nothing are counted but not listed.
+- **How much is left**, or that it is unknown — never a guessed zero.
+
+## Exit codes
+
+| code | meaning |
+|---|---|
+| 0 | the ledger is complete: every limit read, every process of the UID read |
+| 2 | the command itself was wrong |
+| 3 | part of the answer is missing (a limit unreadable, or processes we could not read) |
+
+`3` is not a warning about the machine; it is a statement about this report. A
+total with gaps is a lower bound, and a lower bound reads as headroom if you print
+it without saying so.
+
+## Install
+
+```
+go install github.com/atop0914/watchwhy/cmd/watchwhy@latest
+```
+
+Zero third-party dependencies: the build needs nothing but a Go toolchain.
+
+## What it does not do
+
+- **It does not raise any limit.** No `sysctl` suggestions, no writes. A tool that
+  changes the machine while explaining it cannot be trusted about the explanation.
+- **It does not resolve watches to paths yet.** Day 1 of this project reports the
+  inode and device the kernel prints; turning an inode into a path needs a walk
+  with a budget, and a walk that quietly gives up is how tools start lying.
+- **It does not explain `IN_Q_OVERFLOW`.** `max_queued_events` is reported because
+  it is one of the three limits, but a queue overflow is a different symptom with a
+  different cause, and this tool has no measurement for it yet.
+- **It says nothing on non-Linux platforms.** There is no inotify there, so there
+  is no answer; the command refuses instead of printing zeroes.
+
+## Documentation
+
+- [`docs/design.md`](docs/design.md) — the decisions, the measurements they came
+  from, and the boundaries this tool refuses to cross.
