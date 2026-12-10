@@ -322,8 +322,17 @@ func TestFixtureProcess(t *testing.T) {
 		}
 		n++
 	}
-	if err := os.WriteFile(filepath.Join(dir, "ready"), []byte(strconv.Itoa(fd)+" "+strconv.Itoa(n)+"\n"), 0o644); err != nil {
+	// Write the marker through a rename: a reader that only tests for existence
+	// can otherwise open the file in the window between create and write and see
+	// an empty marker. That window is small, which is exactly how it survives
+	// every local run and fails on a loaded runner.
+	readyPath := filepath.Join(dir, "ready")
+	tmp := readyPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.Itoa(fd)+" "+strconv.Itoa(n)+"\n"), 0o644); err != nil {
 		t.Fatalf("write ready: %v", err)
+	}
+	if err := os.Rename(tmp, readyPath); err != nil {
+		t.Fatalf("publish ready: %v", err)
 	}
 	// Block until the parent closes stdin. A pipe, not a sleep: the parent must
 	// see a live process, not a racing one.
@@ -368,18 +377,16 @@ func TestScanSeesWatchesHeldByARealProcess(t *testing.T) {
 
 	ready := filepath.Join(dir, "ready")
 	deadline := time.Now().Add(20 * time.Second)
+	var raw []byte
 	for {
-		if _, err := os.Stat(ready); err == nil {
+		if body, err := os.ReadFile(ready); err == nil && len(body) > 0 {
+			raw = body
 			break
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("fixture never became ready: %s", out.String())
 		}
 		time.Sleep(10 * time.Millisecond)
-	}
-	raw, err := os.ReadFile(ready)
-	if err != nil {
-		t.Fatalf("read ready: %v", err)
 	}
 	fields := strings.Fields(string(raw))
 	if len(fields) != 2 || fields[1] != strconv.Itoa(len(files)) {
