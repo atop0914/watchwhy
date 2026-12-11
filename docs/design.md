@@ -86,6 +86,29 @@ not automatically pass: a program that dropped dumpability, or one in a differen
 user namespace, is unreadable even to its own account. So "I am the same user" is
 not a permission argument — and the tool must not print a total as if it were.
 
+### 2.5 Root is not a permission either
+
+A process whose real UID differs from its effective one — the shape a setuid
+watcher has — is charged to the **real** UID. Reading its `fdinfo` is a separate
+question, and inside a default container the answer is no. Same fixture, same
+reader (root), one flag apart:
+
+```
+$ docker run --cap-add=SYS_PTRACE ...   instances in use 2, watches in use 3
+$ docker run ...                        pid 859 unreadable -> permission denied
+```
+
+`PTRACE_MODE_READ` compares credentials with the target's **real** UID, so root
+reading a process whose real UID is 1000 matches nothing. The way in is
+`CAP_SYS_PTRACE`, which the default Docker capability set does not include;
+`PR_SET_DUMPABLE` does not substitute for it — dumpability is a second gate, not a
+replacement. (The fixture sets dumpable back to 1 after `setresuid`, which is what
+a real setuid program usually does; it still needed the capability.)
+
+Two consequences. The identity note of §3.3 can only be printed for a process we
+could read — an unreadable setuid watcher becomes a gap, and a gap still names the
+PID and its reason. And "I am root" is not an argument that a scan is complete.
+
 ## 3. Decisions
 
 ### 3.1 Unknown is not zero, and neither is a guess
@@ -111,6 +134,29 @@ with zero watches (they spend the instance limit). The remaining processes of th
 UID are summarised in one line: `/` a reader who counts rows would otherwise think
 the table is the whole account.
 
+`-min-watches N` filters **the table only**. Totals, headroom and the count of
+processes holding nothing come from the unfiltered list, and every row the filter
+hides is named:
+
+```
+1 holder(s) with fewer than 4 watch(es) are not listed; the totals above include them
+```
+
+A filter that reached the totals would turn the account into an opinion about which
+rows are interesting, and the dangerous direction is the empty table: with holders
+present, "no process of this UID holds an instance" must not be printed no matter
+what the view shows.
+
+A process whose effective UID differs from its real one gets one line of its own:
+
+```
+identity
+  pid 859  runs as uid 0 (effective), charged to uid 1000 (real)
+```
+
+The note appears only when the two UIDs differ — on every row it would be noise
+nobody reads, and it would make the setuid case harder to spot.
+
 ### 3.4 Unreadable is a gap; vanished is not
 
 `/proc` changes while it is being read. Two cases that look alike are not:
@@ -123,9 +169,20 @@ the table is the whole account.
 
 ### 3.5 Budgets, and saying so when they bite
 
-The walk stops after a configurable number of processes and file descriptors per
-process, and records `Truncated` — which also forces a lower-bound caveat and
-exit code 3. There is no path through this program where a partial scan exits 0.
+Two budgets: process entries examined, and descriptors examined per process. Both
+are flags (`-budget-procs`, `-budget-fds`) whose defaults are printed by `-h`; a
+budget of zero is a usage error, because a scan that reads nothing would answer
+"nothing is held".
+
+A budget that bites records a **truncation**, not a gap. That difference is the
+sentence: a gap says something refused us, a truncation says we stopped and the
+number is a lower bound. Merging them let the report blame permission for a limit
+it set itself — "pid 859 unreadable" for a process it never tried to read. Either
+one makes the report incomplete and the exit code 3; there is no path through this
+program where a partial scan exits 0.
+
+The two counters that survive truncation are still printed, because they are true
+as far as they go — but only with the sentence that makes them a lower bound.
 
 ### 3.6 The rendering layer reports its own write failures
 
@@ -161,6 +218,15 @@ sentence is the one that lies.
   the right count, and the actual inodes of those files. A second descriptor is
   opened and left empty to prove empty instances are counted.
 - Reverse assertions: another UID's scan must not contain that PID; a `setuid`
-  process must be charged to its real UID and absent from root's budget.
+  process must be charged to its real UID and absent from root's budget; a process
+  whose two UIDs are equal must not get the setuid note; a display filter must
+  leave the totals and the "other process(es)" count unchanged, and must not turn
+  an empty table into "no process holds an instance"; a complete scan must never
+  call itself a lower bound.
+- The setuid attribution was also run for real (§2.5), with a helper that calls
+  `setresuid(1000, 0, 0)`: the report said `2 instances, 3 watches` with a note
+  charged to uid 1000, while `-min-watches 4` hid the row and left `2` and `3` in
+  place. Both budgets were made to bite on the real table (`-budget-procs 1` →
+  `stopped at the 1-entry process budget`, exit 3).
 - `fdinfo` fixtures are byte-for-byte captures from a 6.x kernel.
 - The `SKIP` count is gated at 0 in CI: a test that skips did not ask its question.

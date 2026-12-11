@@ -43,15 +43,26 @@ headroom
 - **Who is holding them.** One line per process that actually holds a descriptor,
   with its watch count and instance count, read from `/proc/<pid>/fdinfo/<fd>`.
   Processes that hold nothing are counted but not listed.
+- **Whose budget a setuid watcher spends.** The kernel charges inotify to the
+  *real* UID, so a `sudo`-started watcher is billed to your account, not to root's.
+  When a process's effective UID differs, the report says so on one line.
 - **How much is left**, or that it is unknown — never a guessed zero.
+
+Two flags narrow the detail without changing the account:
+
+| flag | effect |
+|---|---|
+| `-min-watches N` | list only processes holding at least N watches; totals, headroom and the "other process(es)" count still cover everyone, and the hidden rows are counted in a line of their own |
+| `-budget-procs N`, `-budget-fds N` | bound the walk (defaults in `-h`); a budget that stops the scan makes every total a **lower bound** and the exit code 3 |
+
 
 ## Exit codes
 
 | code | meaning |
 |---|---|
-| 0 | the ledger is complete: every limit read, every process of the UID read |
+| 0 | the ledger is complete: every limit read, every process of the UID read in full |
 | 2 | the command itself was wrong |
-| 3 | part of the answer is missing (a limit unreadable, or processes we could not read) |
+| 3 | part of the answer is missing (a limit unreadable, a process we could not read, or a budget that stopped the scan) |
 
 `3` is not a warning about the machine; it is a statement about this report. A
 total with gaps is a lower bound, and a lower bound reads as headroom if you print
@@ -69,9 +80,12 @@ Zero third-party dependencies: the build needs nothing but a Go toolchain.
 
 - **It does not raise any limit.** No `sysctl` suggestions, no writes. A tool that
   changes the machine while explaining it cannot be trusted about the explanation.
-- **It does not resolve watches to paths yet.** Day 1 of this project reports the
-  inode and device the kernel prints; turning an inode into a path needs a walk
-  with a budget, and a walk that quietly gives up is how tools start lying.
+- **It does not resolve watches to paths yet.** It reports the inode and device the
+  kernel prints; turning an inode into a path needs a walk with a budget, and a
+  walk that quietly gives up is how tools start lying.
+- **It cannot see a process the kernel will not open.** A watcher whose real UID
+  differs from its effective one needs `CAP_SYS_PTRACE` to read — root in a default
+  container does not have it. That process becomes a gap named by PID, not a zero.
 - **It does not explain `IN_Q_OVERFLOW`.** `max_queued_events` is reported because
   it is one of the three limits, but a queue overflow is a different symptom with a
   different cause, and this tool has no measurement for it yet.
