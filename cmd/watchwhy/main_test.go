@@ -75,6 +75,17 @@ func tailOfLineWith(text, label string) string {
 	return ""
 }
 
+// fieldsOfLineWith returns the fields of the first line containing label, with
+// the padding stripped: the only way to check column order in a padded table.
+func fieldsOfLineWith(text, label string) []string {
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, label) {
+			return strings.Fields(line)
+		}
+	}
+	return nil
+}
+
 func TestUsageErrors(t *testing.T) {
 	cases := [][]string{
 		{"-uid", "abc"},
@@ -322,27 +333,29 @@ func TestMinWatchesFiltersRowsNotTheLedger(t *testing.T) {
 		t.Fatalf("the unfiltered table is missing a holder:\n%s", all)
 	}
 
-	out, _, code := runWith(t, "-uid", "4242", "-proc", proc, "-sys", sys, "-min-watches", "2")
+	out, _, code := runWith(t, "-uid", "4242", "-proc", proc, "-sys", sys, "-min-watches", "3")
 	if code != exitOK {
 		t.Fatalf("exit %d, want 0 with a filter\n%s", code, out)
 	}
 	if strings.Contains(out, "helper") {
-		t.Fatalf("a holder with 1 watch was listed under -min-watches 2:\n%s", out)
+		t.Fatalf("a holder with 1 watch was listed under -min-watches 3:\n%s", out)
 	}
+	// The boundary is inclusive: a process holding exactly 3 must stay. A filter
+	// that loses its own threshold hides the row the user asked for.
 	if !strings.Contains(out, "busy") {
-		t.Fatalf("a holder with 3 watches was filtered out:\n%s", out)
+		t.Fatalf("a holder with exactly 3 watches was filtered out by -min-watches 3:\n%s", out)
 	}
 	// The numbers are the ledger, not the view. Filtering them here is the
 	// mistake that silently shrinks an account and turns it into headroom.
 	for label, want := range map[string]string{"watches in use": "4", "instances in use": "2"} {
 		if got := tailOfLineWith(out, label); got != want {
-			t.Fatalf("%q = %q under -min-watches 2, want %q:\n%s", label, got, want, out)
+			t.Fatalf("%q = %q under -min-watches 3, want %q:\n%s", label, got, want, out)
 		}
 	}
 	if !strings.Contains(out, "1 other process(es) of this uid hold no inotify descriptor") {
 		t.Fatalf("the count of processes holding nothing changed under a display filter:\n%s", out)
 	}
-	if !strings.Contains(out, "1 holder(s) with fewer than 2 watch(es) are not listed") {
+	if !strings.Contains(out, "1 holder(s) with fewer than 3 watch(es) are not listed") {
 		t.Fatalf("the filter hid a row without saying so:\n%s", out)
 	}
 }
@@ -422,6 +435,12 @@ func TestWatchesAndInstancesAreCountedApart(t *testing.T) {
 		if got := tailOfLineWith(out, label); got != want {
 			t.Fatalf("%q = %q, want %q:\n%s", label, got, want, out)
 		}
+	}
+	// Column order, not just totals: a row whose two counters are swapped makes
+	// the table unrecomputable while every aggregate still adds up.
+	row := fieldsOfLineWith(out, "helper")
+	if len(row) < 4 || row[0] != "100" || row[1] != "3" || row[2] != "2" || row[3] != "helper" {
+		t.Fatalf("holder row = %v, want [100 3 2 helper] (pid, watches, instances, command):\n%s", row, out)
 	}
 }
 
