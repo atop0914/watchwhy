@@ -231,8 +231,16 @@ func TestProcessBudgetTruncatesAndSaysSo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Scan: %v", err)
 	}
-	if !got.Truncated {
-		t.Fatal("Truncated = false after stopping at the budget")
+	if len(got.Truncations) != 1 {
+		t.Fatalf("truncations = %+v, want exactly one for the process budget", got.Truncations)
+	}
+	if cut := got.Truncations[0]; cut.Kind != KindProcesses || cut.Limit != 2 || cut.PID != 0 {
+		t.Fatalf("truncation = %+v, want {PID:0 Kind:%s Limit:2}", cut, KindProcesses)
+	}
+	// A budget is our own stop, not the kernel's refusal. Calling it a gap would
+	// put a limit we chose into the section that blames permission.
+	if len(got.Gaps) != 0 {
+		t.Fatalf("gaps = %+v, want none: a budget is not an unreadable process", got.Gaps)
 	}
 	if got.Complete() {
 		t.Fatal("Complete = true on a truncated scan")
@@ -243,16 +251,33 @@ func TestFDsPerProcessBudgetTruncatesAndSaysSo(t *testing.T) {
 	f := newFixture(t)
 	f.write("100/status", statusBody(1000, 1000))
 	f.write("100/comm", "manyfds\n")
-	for i := 3; i < 8; i++ {
+	for i := 3; i < 7; i++ {
 		f.link("100/fd/"+strconv.Itoa(i), "/tmp/a-file")
 		f.write("100/fdinfo/"+strconv.Itoa(i), "pos:\t0\nflags:\t02\n")
 	}
+	// The inotify descriptor sorts last, so the budget stops before it: the
+	// lowered count below is the reason a truncated number may not be printed
+	// as a total.
+	f.link("100/fd/7", "anon_inode:inotify")
+	f.write("100/fdinfo/7", inotifyLine(1, 0x100))
 	got, err := Scan(f.root, 1000, Options{MaxFDsPerProc: 2})
 	if err != nil {
 		t.Fatalf("Scan: %v", err)
 	}
-	if len(got.Gaps) != 1 || !strings.Contains(got.Gaps[0].Reason, "file descriptors") {
-		t.Fatalf("gaps = %+v, want one descriptor-budget gap", got.Gaps)
+	if len(got.Truncations) != 1 {
+		t.Fatalf("truncations = %+v, want one for the descriptor budget", got.Truncations)
+	}
+	if cut := got.Truncations[0]; cut.Kind != KindDescriptors || cut.PID != 100 || cut.Limit != 2 {
+		t.Fatalf("truncation = %+v, want {PID:100 Kind:%s Limit:2}", cut, KindDescriptors)
+	}
+	if len(got.Gaps) != 0 {
+		t.Fatalf("gaps = %+v, want none: our own budget is not a refusal", got.Gaps)
+	}
+	if got.Complete() {
+		t.Fatal("Complete = true after stopping inside a process")
+	}
+	if got.InstanceCount() != 0 || got.WatchCount() != 0 {
+		t.Fatalf("instances=%d watches=%d, want 0/0: the descriptor past the budget was never read", got.InstanceCount(), got.WatchCount())
 	}
 }
 

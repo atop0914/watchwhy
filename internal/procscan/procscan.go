@@ -34,12 +34,39 @@ var ErrUnsupported = errors.New("inotify is a Linux interface; this platform has
 // inotifyAnonInode is what readlink(2) returns for an inotify descriptor.
 const inotifyAnonInode = "anon_inode:inotify"
 
+// Defaults for Options. They are exported because the command line shows them:
+// a budget the user cannot name is a budget they cannot raise.
+const (
+	DefaultMaxProcesses  = 4096
+	DefaultMaxFDsPerProc = 8192
+)
+
 // Options bounds the walk. A /proc that grows while we read it can make an
 // unbounded scan hang, and a hang on the machine you are debugging is a
 // spectacularly unhelpful failure mode.
 type Options struct {
-	MaxProcesses  int // default 4096
-	MaxFDsPerProc int // default 8192
+	MaxProcesses  int // default DefaultMaxProcesses
+	MaxFDsPerProc int // default DefaultMaxFDsPerProc
+}
+
+// The two budgets that can end a walk early.
+const (
+	KindProcesses   = "processes"
+	KindDescriptors = "descriptors"
+)
+
+// Truncation records a budget that ended a walk early. It is deliberately not a
+// Gap, because the two say different things: a gap means something refused us
+// and part of the answer is missing, while a truncation means we chose to stop
+// and the answer is a lower bound. Both make the report incomplete; only one of
+// them is about permission, and merging them would let the report blame the
+// kernel for a limit we set ourselves.
+//
+// PID is 0 for KindProcesses: that budget is not about any one process.
+type Truncation struct {
+	PID   int
+	Kind  string
+	Limit int
 }
 
 // Instance is one inotify descriptor of one process.
@@ -74,15 +101,14 @@ type Gap struct {
 }
 
 // Result is the answer. Totals are only meaningful together with Gaps and
-// Truncated: a total with gaps is a lower bound, and the caller must say so.
+// Truncations: a total with either is a lower bound, and the caller must say so.
 type Result struct {
-	Root      string
-	UID       int
-	Processes []Process
-	Gaps      []Gap
-	Truncated bool
-	ProcSeen  int
-	FDSeen    int
+	Root        string
+	UID         int
+	Processes   []Process
+	Gaps        []Gap
+	Truncations []Truncation
+	ProcSeen    int
 }
 
 // WatchCount is the number of watches held by the subject UID, as observed.
@@ -103,9 +129,9 @@ func (r Result) InstanceCount() int {
 	return n
 }
 
-// Complete reports whether every process of the UID was read. Totals are exact
-// only when this is true.
-func (r Result) Complete() bool { return len(r.Gaps) == 0 && !r.Truncated }
+// Complete reports whether every process of the UID was read, in full. Totals
+// are exact only when this is true.
+func (r Result) Complete() bool { return len(r.Gaps) == 0 && len(r.Truncations) == 0 }
 
 // Holders returns the processes that actually hold an inotify descriptor, in
 // PID order. A process with no descriptor is not a row: it spent nothing, and
@@ -126,10 +152,10 @@ func (r Result) Holders() []Process {
 // listed; individual unreadable processes become gaps.
 func Scan(root string, uid int, opts Options) (Result, error) {
 	if opts.MaxProcesses <= 0 {
-		opts.MaxProcesses = 4096
+		opts.MaxProcesses = DefaultMaxProcesses
 	}
 	if opts.MaxFDsPerProc <= 0 {
-		opts.MaxFDsPerProc = 8192
+		opts.MaxFDsPerProc = DefaultMaxFDsPerProc
 	}
 	if root == "" {
 		root = DefaultRoot
@@ -150,12 +176,13 @@ func Scan(root string, uid int, opts Options) (Result, error) {
 			continue
 		}
 		if res.ProcSeen >= opts.MaxProcesses {
-			res.Truncated = true
+			res.Truncations = append(res.Truncations, Truncation{Kind: KindProcesses, Limit: opts.MaxProcesses})
 			break
 		}
 		res.ProcSeen++
-		p, gaps := scanProcess(root, pid, uid, opts)
+		p, gaps, cuts := scanProcess(root, pid, uid, opts)
 		res.Gaps = append(res.Gaps, gaps...)
+		res.Truncations = append(res.Truncations, cuts...)
 		if p != nil {
 			res.Processes = append(res.Processes, *p)
 		}
@@ -166,6 +193,14 @@ func Scan(root string, uid int, opts Options) (Result, error) {
 			return res.Gaps[i].PID < res.Gaps[j].PID
 		}
 		return res.Gaps[i].Reason < res.Gaps[j].Reason
+	})
+	// Read order is readdir order, which is not stable; a report whose caveat
+	// lines move between runs is hard to diff.
+	sort.Slice(res.Truncations, func(i, j int) bool {
+		if res.Truncations[i].PID != res.Truncations[j].PID {
+			return res.Truncations[i].PID < res.Truncations[j].PID
+		}
+		return res.Truncations[i].Kind < res.Truncations[j].Kind
 	})
 	return res, nil
 }
@@ -183,7 +218,7 @@ func parsePID(name string) (int, bool) {
 	return pid, true
 }
 
-func scanProcess(root string, pid, uid int, opts Options) (*Process, []Gap) {
+func scanProcess(root string, pid, uid int, opts Options) (*Process, []Gap, []Truncation) {
 	base := filepath.Join(root, strconv.Itoa(pid))
 	real, eff, err := readUIDs(filepath.Join(base, "status"))
 	if err != nil {
@@ -191,25 +226,26 @@ func scanProcess(root string, pid, uid int, opts Options) (*Process, []Gap) {
 		// changes under any reader, and counting that as "unreadable" would make
 		// every scan on a busy machine incomplete.
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, []Gap{{PID: pid, Reason: err.Error()}}
+		return nil, []Gap{{PID: pid, Reason: err.Error()}}, nil
 	}
 	if real != uid {
-		return nil, nil
+		return nil, nil, nil
 	}
 	p := &Process{PID: pid, RealUID: real, EffUID: eff, Comm: readComm(base)}
 	res, err := scanFDs(base, pid, opts)
 	if err != nil {
-		return p, []Gap{{PID: pid, Reason: err.Error()}}
+		return p, []Gap{{PID: pid, Reason: err.Error()}}, nil
 	}
 	p.Instances = res.instances
-	return p, res.gaps
+	return p, res.gaps, res.truncations
 }
 
 type fdResult struct {
-	instances []Instance
-	gaps      []Gap
+	instances   []Instance
+	gaps        []Gap
+	truncations []Truncation
 }
 
 func scanFDs(base string, pid int, opts Options) (fdResult, error) {
@@ -229,7 +265,10 @@ func scanFDs(base string, pid int, opts Options) (fdResult, error) {
 			continue
 		}
 		if seen >= opts.MaxFDsPerProc {
-			out.gaps = append(out.gaps, Gap{PID: pid, Reason: fmt.Sprintf("more than %d file descriptors, stopped reading this process", opts.MaxFDsPerProc)})
+			// Our own budget, not the kernel's refusal: the descriptors after
+			// this point are not "unreadable", they are unread. Saying it as a
+			// gap would blame the process for a limit we set.
+			out.truncations = append(out.truncations, Truncation{PID: pid, Kind: KindDescriptors, Limit: opts.MaxFDsPerProc})
 			break
 		}
 		seen++

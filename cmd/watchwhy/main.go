@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/atop0914/watchwhy/internal/limits"
@@ -32,6 +33,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	uid := fs.Int("uid", os.Getuid(), "the UID whose inotify budget to explain (default: yours)")
 	procRoot := fs.String("proc", procscan.DefaultRoot, "the process table to read")
 	sysDir := fs.String("sys", limits.DefaultDir, "where the kernel exposes the inotify limits")
+	minWatches := fs.Int("min-watches", 0, "list only processes holding at least this many watches (totals keep everyone)")
+	budgetProcs := fs.Int("budget-procs", procscan.DefaultMaxProcesses, "stop after this many process entries")
+	budgetFDs := fs.Int("budget-fds", procscan.DefaultMaxFDsPerProc, "stop reading a process after this many descriptors")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -43,16 +47,31 @@ func run(args []string, stdout, stderr io.Writer) int {
 		say(stderr, "watchwhy: -uid must not be negative\n")
 		return exitUsage
 	}
+	if *minWatches < 0 {
+		say(stderr, "watchwhy: -min-watches must not be negative\n")
+		return exitUsage
+	}
+	if *budgetProcs <= 0 {
+		say(stderr, "watchwhy: -budget-procs must be positive (a scan that reads nothing answers nothing)\n")
+		return exitUsage
+	}
+	if *budgetFDs <= 0 {
+		say(stderr, "watchwhy: -budget-fds must be positive (a scan that reads nothing answers nothing)\n")
+		return exitUsage
+	}
 
 	lim := limits.Read(*sysDir)
-	scan, err := procscan.Scan(*procRoot, *uid, procscan.Options{})
+	scan, err := procscan.Scan(*procRoot, *uid, procscan.Options{
+		MaxProcesses:  *budgetProcs,
+		MaxFDsPerProc: *budgetFDs,
+	})
 	if err != nil {
 		// The scan itself failed. Say which part, and print no ledger: a table
 		// built from a table we could not read is a guess with a straight face.
 		say(stderr, "watchwhy: %v\n", err)
 		return exitIncomplete
 	}
-	if err := render(stdout, lim, scan); err != nil {
+	if err := render(stdout, lim, scan, view{minWatches: *minWatches}); err != nil {
 		say(stderr, "watchwhy: %v\n", err)
 		return exitIncomplete
 	}
@@ -84,7 +103,14 @@ func (p *printer) printf(format string, args ...any) {
 	_, p.err = fmt.Fprintf(p.w, format, args...)
 }
 
-func render(w io.Writer, lim limits.Limits, scan procscan.Result) error {
+// view holds the choices that change what is printed, never what is counted. A
+// display filter that reaches the totals turns an account into an opinion about
+// which rows are interesting.
+type view struct {
+	minWatches int
+}
+
+func render(w io.Writer, lim limits.Limits, scan procscan.Result, v view) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	p := &printer{w: tw}
 	p.printf("inotify limits\t%s\n", lim.Dir)
@@ -97,11 +123,29 @@ func render(w io.Writer, lim limits.Limits, scan procscan.Result) error {
 	p.printf("\nheadroom\n")
 	headroom(p, lim.Inst, scan.InstanceCount(), "instance")
 	headroom(p, lim.Watch, scan.WatchCount(), "watch")
-	if holders := scan.Holders(); len(holders) > 0 {
-		p.printf("\n  pid\twatches\tinstances\tcommand\n")
-		for _, proc := range holders {
-			p.printf("  %d\t%d\t%d\t%s\n", proc.PID, proc.WatchCount(), len(proc.Instances), proc.Comm)
+	// Everything below counts from the unfiltered holder list: the filter is a
+	// view of the detail, and the detail is where a reader looks for the culprit.
+	holders := scan.Holders()
+	if len(holders) > 0 {
+		shown := holders
+		if v.minWatches > 0 {
+			shown = make([]procscan.Process, 0, len(holders))
+			for _, proc := range holders {
+				if proc.WatchCount() >= v.minWatches {
+					shown = append(shown, proc)
+				}
+			}
 		}
+		if len(shown) > 0 {
+			p.printf("\n  pid\twatches\tinstances\tcommand\n")
+			for _, proc := range shown {
+				p.printf("  %d\t%d\t%d\t%s\n", proc.PID, proc.WatchCount(), len(proc.Instances), proc.Comm)
+			}
+		}
+		if hidden := len(holders) - len(shown); hidden > 0 {
+			p.printf("\n%d holder(s) with fewer than %d watch(es) are not listed; the totals above include them\n", hidden, v.minWatches)
+		}
+		identityNotes(p, holders)
 		// The processes that hold nothing are not rows, but they are not
 		// invisible either: a reader counting rows would otherwise think the
 		// table is the whole account.
@@ -109,10 +153,18 @@ func render(w io.Writer, lim limits.Limits, scan procscan.Result) error {
 	} else if scan.Complete() {
 		p.printf("\nno process of uid %d holds an inotify instance (%d processes read)\n", scan.UID, len(scan.Processes))
 	} else {
-		// With gaps, "no process holds one" is a claim we cannot make: the ones
-		// we could not read are exactly the ones that might be holding them.
-		p.printf("\nnone of the %d processes we could read holds an inotify descriptor; %d could not be read\n",
-			len(scan.Processes), len(scan.Gaps))
+		// With a gap or a budget, "no process holds one" is a claim we cannot
+		// make: the processes we did not read are exactly the ones that might be
+		// holding them.
+		var why []string
+		if n := len(scan.Gaps); n > 0 {
+			why = append(why, fmt.Sprintf("%d could not be read", n))
+		}
+		if len(scan.Truncations) > 0 {
+			why = append(why, "the scan stopped at a budget")
+		}
+		p.printf("\nnone of the %d processes we could read holds an inotify descriptor; %s\n",
+			len(scan.Processes), strings.Join(why, " and "))
 	}
 	// Flush is the last chance to learn that the output did not fit: tabwriter
 	// only reports a write error here.
@@ -123,6 +175,26 @@ func render(w io.Writer, lim limits.Limits, scan procscan.Result) error {
 		return p.err
 	}
 	return caveats(w, lim, scan)
+}
+
+// identityNotes names the processes whose effective UID is not the one that
+// pays. The kernel charges inotify to the real UID, so a setuid program spends
+// somebody else's budget; a report that printed only the effective UID would
+// point the reader at the wrong account. Processes whose two UIDs are equal get
+// no note: a note on every row is a note nobody reads.
+func identityNotes(p *printer, holders []procscan.Process) {
+	wrote := false
+	for _, proc := range holders {
+		if proc.EffUID == proc.RealUID {
+			continue
+		}
+		if !wrote {
+			p.printf("\nidentity\n")
+			wrote = true
+		}
+		p.printf("  pid %d\truns as uid %d (effective), charged to uid %d (real)\n",
+			proc.PID, proc.EffUID, proc.RealUID)
+	}
 }
 
 func headroom(p *printer, v limits.Value, used int, what string) {
@@ -149,8 +221,13 @@ func caveats(w io.Writer, lim limits.Limits, scan procscan.Result) error {
 	for _, problem := range lim.Problems() {
 		lines = append(lines, "limit unreadable -> "+problem)
 	}
-	if scan.Truncated {
-		lines = append(lines, fmt.Sprintf("stopped after %d processes (budget); totals are a lower bound", scan.ProcSeen))
+	for _, cut := range scan.Truncations {
+		switch cut.Kind {
+		case procscan.KindProcesses:
+			lines = append(lines, fmt.Sprintf("stopped at the %d-entry process budget; the totals are a lower bound", cut.Limit))
+		case procscan.KindDescriptors:
+			lines = append(lines, fmt.Sprintf("pid %d: stopped at the %d-descriptor budget; its share of the totals is a lower bound", cut.PID, cut.Limit))
+		}
 	}
 	for _, g := range scan.Gaps {
 		lines = append(lines, fmt.Sprintf("pid %d unreadable -> %s", g.PID, g.Reason))
