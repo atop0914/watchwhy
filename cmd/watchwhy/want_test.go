@@ -12,12 +12,16 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/atop0914/watchwhy/internal/procscan"
 )
 
 // ---------- -want: does this path fit ----------
 
 // devInoOf asks the filesystem, never the test author: a hand-written device
-// number would make the fixture agree with a bug in the comparison.
+// number would make the fixture agree with a bug in the comparison. The device
+// is normalised the same way Stat does it, because fdinfo prints the kernel's
+// encoding and stat prints another.
 func devInoOf(t *testing.T, path string) (dev, ino uint64) {
 	t.Helper()
 	info, err := os.Stat(path)
@@ -25,7 +29,7 @@ func devInoOf(t *testing.T, path string) (dev, ino uint64) {
 		t.Fatalf("stat %s: %v", path, err)
 	}
 	st := info.Sys().(*syscall.Stat_t)
-	return uint64(st.Dev), uint64(st.Ino)
+	return procscan.KernelDev(uint64(st.Dev)), uint64(st.Ino)
 }
 
 // watchLine is one fdinfo watch line in the format the kernel prints, for the

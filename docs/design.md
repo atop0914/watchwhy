@@ -64,9 +64,10 @@ inotify wd:1 ino:87460 sdev:4f mask:fff ignored_mask:0 fhandle-bytes:8 ...
 
 - `wd` — the watch descriptor the program knows.
 - `ino` — the watched inode, hexadecimal.
-- `sdev` — the device the inode lives on, hexadecimal, in the same 32-bit form
-  `stat(2)` returns in `st_dev`. Matching a watch to a path must compare `sdev`
-  against `Stat_t.Dev`, not against a decoded major:minor.
+- `sdev` — the device the inode lives on, hexadecimal, in the **kernel's**
+  32-bit `MKDEV(major, minor)` form (12 major bits, 20 minor bits). Matching a
+  watch to a path must compare it against `st_dev` **after** converting, not
+  raw: `stat(2)` reports a different, wider encoding. §2.7 is the measurement.
 - `mask` / `ignored_mask` — the event mask, and the part the program has already
   removed.
 
@@ -131,9 +132,42 @@ a watch) is impossible in that direction: a real watch always matches both
 keys. So the failing direction of an inode-only comparison is the expensive
 one, and `internal/want` compares both.
 
-`sdev` in fdinfo and `st_dev` in `stat(2)` are the same 32-bit encoding
-(§2.3), which is what makes this comparison legal without any decoding — and
-why `fdinfo.SplitDev` exists for display only.
+`sdev` in fdinfo and `st_dev` in `stat(2)` describe the same device, but in two
+different encodings — §2.7 is the measurement, and `procscan.KernelDev` is the
+one conversion between them.
+
+### 2.7 `st_dev` and `sdev` are the same device in two encodings
+
+The first CI run of `-want` failed on GitHub's runner, and it was right:
+
+```
+verdict  unknown — 3 process(es) of uid 1001 could not be read
+  pid 6098 watches 1  instances 1  watchwhy.test      <- the holder is right there
+```
+
+The single real watch was in the scan and did not match the path it was made on.
+`stat(2)` reports `st_dev` in the wide `gnu_dev` layout (minor above 8 bits
+pushed past bit 12, major above 12 bits pushed past bit 32); fdinfo prints the
+in-kernel `MKDEV(major, minor)`. For a device with major 0 and minor under 256 —
+overlayfs `0:79` and tmpfs `0:149`, which is everything the test container has —
+the two numbers are *identical*, so comparing them raw looks correct. On the
+runner `/tmp` is on `258:193`:
+
+```
+stat    st_dev = 0x102c1
+fdinfo  sdev   = 0x102000c1
+```
+
+Same device, different numbers, no match. The failing direction is the expensive
+one: a watch that exists is reported as absent, so a path somebody is watching
+looks free. `procscan.KernelDev` converts once, in `Stat`, and every comparison
+downstream uses the kernel's encoding. The pure test pins `0x102c1 →
+0x102000c1`, because on this machine nothing else can.
+
+This also retires an earlier belief of this project ("`sdev` and `st_dev` are the
+same 32-bit number"): true for the filesystems in the container, false in
+general. A fact that holds only on the machine it was measured on is the kind of
+fact that has to be written down with its domain.
 
 ## 3. Decisions
 ### 3.1 Unknown is not zero, and neither is a guess
