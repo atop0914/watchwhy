@@ -4,6 +4,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,12 +14,20 @@ import (
 
 	"github.com/atop0914/watchwhy/internal/limits"
 	"github.com/atop0914/watchwhy/internal/procscan"
+	"github.com/atop0914/watchwhy/internal/want"
 )
 
 // Exit codes. Nothing here is a warning: either the answer is whole, the
-// question was malformed, or part of the answer is missing.
+// question was malformed, the question has a definite no for an answer, or part
+// of the answer is missing.
+//
+// 1 belongs to -want and only to -want. Putting "does not fit" on 2 would make
+// it indistinguishable from a mistyped flag, and a script cannot act on that:
+// one is a reason to pick another path, the other is a reason to fix the
+// command.
 const (
 	exitOK         = 0
+	exitNo         = 1
 	exitUsage      = 2
 	exitIncomplete = 3
 )
@@ -36,6 +45,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	minWatches := fs.Int("min-watches", 0, "list only processes holding at least this many watches (totals keep everyone)")
 	budgetProcs := fs.Int("budget-procs", procscan.DefaultMaxProcesses, "stop after this many process entries")
 	budgetFDs := fs.Int("budget-fds", procscan.DefaultMaxFDsPerProc, "stop reading a process after this many descriptors")
+	wantPath := fs.String("want", "", "answer whether this path fits the uid's inotify budget: fits (0), blocked (1), unknown (3)")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -60,6 +70,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 
+	// Resolve the asked-about path before walking the table: a path that cannot
+	// be resolved is not a budget question, and spending a full /proc scan to
+	// then answer a different question is how a slow tool hides a typo.
+	var (
+		target procscan.Target
+		err    error
+		asked  = *wantPath != ""
+	)
+	if asked {
+		if target, err = procscan.Stat(*wantPath); err != nil {
+			say(stderr, "watchwhy: -want %s\n", pathProblem(err))
+			return exitIncomplete
+		}
+	}
+
 	lim := limits.Read(*sysDir)
 	scan, err := procscan.Scan(*procRoot, *uid, procscan.Options{
 		MaxProcesses:  *budgetProcs,
@@ -71,14 +96,45 @@ func run(args []string, stdout, stderr io.Writer) int {
 		say(stderr, "watchwhy: %v\n", err)
 		return exitIncomplete
 	}
-	if err := render(stdout, lim, scan, view{minWatches: *minWatches}); err != nil {
+	v := view{minWatches: *minWatches}
+	var verdict *want.Verdict
+	if asked {
+		got := want.Judge(target, scan, lim)
+		verdict = &got
+		v.want = verdict
+	}
+	if err := render(stdout, lim, scan, v); err != nil {
 		say(stderr, "watchwhy: %v\n", err)
 		return exitIncomplete
+	}
+	if verdict != nil {
+		return wantExit(*verdict)
 	}
 	if !lim.AllKnown() || !scan.Complete() {
 		return exitIncomplete
 	}
 	return exitOK
+}
+
+// pathProblem turns a failed resolution into the sentence it deserves. Three
+// reasons, three sentences: "does not exist" sends the reader to their config,
+// "cannot be read" sends them to permissions, and "a parent is not a directory"
+// sends them to the shape of the path. One merged "cannot check" would send them
+// nowhere.
+func pathProblem(err error) string {
+	var pe *procscan.PathError
+	if !errors.As(err, &pe) {
+		return err.Error()
+	}
+	switch pe.Kind {
+	case procscan.PathMissing:
+		return pe.Path + ": this path does not exist"
+	case procscan.PathDenied:
+		return fmt.Sprintf("%s: cannot be read (%v)", pe.Path, pe.Err)
+	case procscan.PathNotDir:
+		return pe.Path + ": one of its parent components is not a directory"
+	}
+	return fmt.Sprintf("%s: cannot be resolved (%v)", pe.Path, pe.Err)
 }
 
 // say writes a diagnostic and deliberately ignores the error: the exit code is
@@ -108,6 +164,7 @@ func (p *printer) printf(format string, args ...any) {
 // which rows are interesting.
 type view struct {
 	minWatches int
+	want       *want.Verdict
 }
 
 func render(w io.Writer, lim limits.Limits, scan procscan.Result, v view) error {
@@ -165,6 +222,12 @@ func render(w io.Writer, lim limits.Limits, scan procscan.Result, v view) error 
 		}
 		p.printf("\nnone of the %d processes we could read holds an inotify descriptor; %s\n",
 			len(scan.Processes), strings.Join(why, " and "))
+	}
+	// The verdict comes after the ledger it is a claim about, and before the
+	// caveats, because a reader who stops at the verdict must still see what was
+	// missing from it.
+	if v.want != nil {
+		renderWant(p, *v.want)
 	}
 	// Flush is the last chance to learn that the output did not fit: tabwriter
 	// only reports a write error here.
