@@ -24,10 +24,19 @@ type Watch struct {
 	IgnoredMask uint32
 }
 
+// SplitDev decodes a raw dev_t for display only. The kernel's two encodings of
+// the same value (the 32-bit one in fdinfo and st_dev, and the wide one in
+// modern stat) do not line up bit for bit, which is exactly why nothing in this
+// project ever compares decoded pairs: it compares the raw number. One decoder,
+// used by every printer, so two reports cannot disagree about a device.
+func SplitDev(dev uint64) (major, minor uint32) {
+	return uint32((dev >> 20) & 0xfff), uint32(dev & 0xfffff)
+}
+
 // Device splits SDev into major and minor for display only. Matching must use
 // SDev itself: it is the same 32-bit value stat(2) returns in st_dev.
 func (w Watch) Device() (major, minor uint32) {
-	return uint32((w.SDev >> 20) & 0xfff), uint32(w.SDev & 0xfffff)
+	return SplitDev(w.SDev)
 }
 
 // Instance is one inotify file descriptor and the watches it holds.
