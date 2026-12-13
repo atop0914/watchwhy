@@ -62,8 +62,11 @@ func TestPathsNamesTheFileAWatchPointsAt(t *testing.T) {
 	}
 	// The surface has to be printed: every "not found" below is a claim about
 	// exactly these roots, and a claim without its surface cannot be checked.
-	if !strings.Contains(section, real) {
-		t.Fatalf("the searched root is not disclosed:\n%s", section)
+	// The assertion is on the line, not on the report: the watched path contains
+	// the root as a prefix, so searching the whole section would pass even with
+	// the disclosure line deleted.
+	if row := fieldsOfLineWith(section, "searched"); len(row) < 2 || row[0] != "searched" || row[1] != real {
+		t.Fatalf("the searched root is not disclosed as its own line (row %v):\n%s", row, section)
 	}
 	if strings.Contains(section, "no name") {
 		t.Fatalf("a found name was also reported as missing:\n%s", section)
