@@ -169,7 +169,80 @@ same 32-bit number"): true for the filesystems in the container, false in
 general. A fact that holds only on the machine it was measured on is the kind of
 fact that has to be written down with its domain.
 
+### 2.8 A name for an inode can only exist on that inode's own filesystem
+
+inotify records `sdev` and `ino` per watch and nothing else. There is no "which
+path" field anywhere in the interface, because a watch outlives its name: the
+directory entry can be deleted while the watch stays valid. So `-paths` has to
+search, and the only question worth answering before searching is *where*.
+
+A directory entry lives in exactly one filesystem, so a name for an inode whose
+`sdev` is `8:64` cannot be under a mount of any other device — walking those is
+pure cost. Measured in the container, with a real helper process watching two
+real files:
+
+```
+$ watchwhy -uid 0 -paths
+paths
+  searched  /etc/hostname /etc/hosts /etc/resolv.conf
+  entries   2 read (budget 200000)
+
+  8:64 ino 552438  1 name(s)
+    /etc/hosts     direct
+
+  8:64 ino 552444  1 name(s)
+    /etc/hostname  direct
+```
+
+Two watched files, two directory entries read. The watched inodes sit on device
+`8:64` — the host's disk, bind-mounted into the container as three single-file
+mounts — and not on the container's overlay (`0:79`). A search rooted at `/`
+would have walked the entire overlay, for two names it could not possibly have
+contained. That measurement is why the search is mount-scoped rather than
+`chdir("/")`-scoped.
+
+The mount table is read by position: after the mount ID, parent ID, major:minor
+and the root inside the filesystem comes the mount point as field five, followed
+by optional tags and a `-` separator. Space, tab, newline and backslash in that
+field are escaped as octal (`/media/My\040Disk`), so reading it raw would stat a
+path that does not exist and drop the mount — the same class of error as reading
+the table by searching for a marker.
+
+Two consequences of the scoping, both printed rather than hidden:
+
+1. **The roots are named in the report.** "Not found" is a claim about exactly
+   those paths; a report that does not name its surface cannot be argued with.
+2. **A mount point that cannot be `stat`ed is a blind spot, not a dropped row.**
+   A mount we could not identify is a mount we might not search, and a silently
+   shortened root list turns into "this inode has no name" for every inode on it.
+
+The budget counts directory entries read, not seconds. A wall-clock budget makes
+a report nobody can reproduce and a test nobody can write; an entry budget makes
+"stopped after 200000 entries" a statement about the search rather than about the
+machine's load.
+
+### 2.9 The same inode can have many names, and the link is not one of them
+
+Measured on one directory: a file `target.txt`, a hard link `linked.txt` to it,
+and a symlink `alias.txt` pointing at it.
+
+```
+want... -paths-all
+  ino <target>  2 name(s)
+    .../target.txt  direct
+    .../alias.txt   via symlink
+  ino <linked>  ... (same inode number as target, not printed separately)
+```
+
+The hard link has the *same* inode, so both entries are `direct`: the name is the
+object. The symlink has a different inode of its own, and
+`inotify_add_watch` follows it, so `alias.txt` is a name that *leads to* the
+object and is reported as such. This is not a cosmetic label: deleting the alias
+leaves the watch alone, deleting the direct name leaves the watch pointing at an
+unlinked inode.
+
 ## 3. Decisions
+
 ### 3.1 Unknown is not zero, and neither is a guess
 
 A limit we cannot read is rendered as `unknown (<path>: <reason>)`, never as `0`
@@ -311,13 +384,64 @@ fit — for somebody — and that difference is a caveat line, not a verdict cha
 filter that reached the verdict could hide the very holder that makes the answer
 `blocked`, which is the one direction a filter must never be able to push.
 
+### 3.9 `-paths`: a name is a measurement, and every list says what it is worth
+
+Four outcomes, and the first is not "the list is complete":
+
+| outcome | meaning |
+|---|---|
+| named | at least one directory entry was seen |
+| not-found | the search covered what it was scoped to and finished |
+| budget | the search stopped at `-paths-budget` |
+| denied | part of the tree could not be read |
+
+The ordering is §3.8's ordering, applied to names instead of watches: a found
+name outranks every hole, because truncation and refusal can hide *another*
+name but cannot unsee this one. With no name, a budget stop outranks a refusal —
+the budget is why the search ended — but the refusal count is still carried
+alongside, because "raise the budget" is bad advice for a directory you are not
+allowed to read.
+
+Evidence is two-valued, and the difference is the difference between editing the
+right name and the wrong one:
+
+| label | what it means |
+|---|---|
+| `direct` | a directory entry whose own inode is the watched one: this name **is** the object. Several of them is what a hard link is. |
+| `via symlink` | a link that resolves to the watched inode: `inotify_add_watch` follows links, so this name **leads to** the object. |
+
+Deleting the alias leaves the watch alone; deleting the direct name leaves the
+watch pointing at an unlinked inode. A report that labelled both `direct` would
+be right about the inode and wrong about the thing the reader is about to edit.
+
+Three bounds are stated rather than assumed:
+
+1. **The default stops at one name per inode and says so.** The second name of a
+   hard link costs the rest of the filesystem, so paying for it is opt-in
+   (`-paths-all`), and the note explaining the shortcut is printed next to the
+   names it applies to — not under `incomplete`, because nothing is missing from
+   the measurement, only from the list.
+2. **`not-found` is an answer, not a hole, and the exit code agrees.** Exit 0 when
+   the search finished with no name; exit 3 when it stopped at a budget or was
+   refused somewhere. A watch outlives its name, so "this inode has no entry any
+   more" is a normal state of a working machine, and the sentence says exactly
+   that instead of implying a failure.
+3. **`-want` and `-paths` are reverse directions of one identity, and they do not
+   share a judgment.** `-want` answers "does this path fit"; `-paths` answers
+   "which names do these inodes have". When both are asked the report prints both
+   sections; `-want`'s definite answer owns the exit code, because a measured hit
+   is a measurement about the budget, not about the names.
+
 ## 4. What this tool refuses to do
 
 - **Raise limits.** No sysctl advice, no writes to `/proc/sys`. The tool explains;
   changing the machine is a separate decision with separate consequences.
-- **Resolve inodes to paths (yet).** It needs a budgeted walk and an explicit
-  "unresolved" tier. Until that exists, printing a guessed path would be worse
-  than printing the inode the kernel gave us.
+- **Promise that a name list is complete.** `-paths` searches the mounts of the
+  inode's device, or the roots you name, and prints that surface. It does not
+  promise there is no other name: a hard link on a mount it did not walk, a bind
+  mount added after the search, an inode reached only through a directory it was
+  not allowed to read — each of those is outside the claim, and the report says
+  which of them applied instead of rounding the list up to "the paths".
 - **Interpret `IN_Q_OVERFLOW`.** Reported as a limit; not explained as a cause.
   A queue overflow means the reader was too slow, which is a different question.
 - **Answer on non-Linux.** `procscan` compiles everywhere (it is only file reads),
@@ -359,3 +483,14 @@ filter that reached the verdict could hide the very holder that makes the answer
   a hit is never `fits`; `-min-watches` cannot hide the holder that makes the
   answer blocked; a path that does not exist and a path with a non-directory
   parent produce two different sentences.
+- `-paths` is verified on real trees: a hard link must come back as two `direct`
+  names, a symlink as one `direct` plus one `via symlink`, a missing root as a
+  blind spot that does not stop the other roots, and a one-entry budget as a
+  truncated search whose entry count is exactly the budget. The inode-only
+  comparison was killed by a mutation that had to drop the device on *both*
+  sides — a single-sided edit only makes the two sides disagree, which is a
+  different bug already covered.
+- One assertion was decorative until a mutation said so: the test for "the
+  searched roots are disclosed" looked for the root's text anywhere in the
+  section, and the watched path contains the root as a prefix, so deleting the
+  disclosure line left it green. It now reads that one line.

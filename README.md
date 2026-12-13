@@ -71,11 +71,41 @@ watches this inode, the watch limit is spent, or the UID holds no instance and
 cannot open one. `unknown` means part of the walk or part of the limits was
 missing, and it is never rendered as a fit.
 
+`-paths` answers the other direction: the kernel gives each watch a device and an
+inode, never a path, so the names have to be searched for.
+
+```
+$ watchwhy -uid 0 -paths
+...
+paths
+  searched  /etc/hostname /etc/hosts /etc/resolv.conf
+  entries   2 read (budget 200000)
+
+  8:64 ino 552438  1 name(s)
+    /etc/hosts     direct
+
+  8:64 ino 552444  1 name(s)
+    /etc/hostname  direct
+```
+
+The search is scoped by the mount table: a name for an inode on device `8:64`
+cannot live on another filesystem, so only the mounts of that device are walked —
+two files, two entries read, instead of a whole tree. The roots are always printed,
+because every "not found" below them is a claim about exactly those paths.
+
+`direct` is a directory entry that **is** the inode (several of them is a hard
+link); `via symlink` is a name that **leads to** it, since `inotify_add_watch`
+follows links. Deleting the alias leaves the watch alone; deleting the direct name
+leaves the watch on an unlinked inode.
+
 Two flags narrow the detail without changing the account:
 
 | flag | effect |
 |---|---|
 | `-want <path>` | answer whether this path fits: `fits` (0) / `blocked` (1) / `unknown` (3). Matching is on device **and** inode, because inode numbers repeat across mounts. The detail filter does not reach this answer. |
+| `-paths` | resolve every watch to the pathnames of its inode, each labelled `direct` or `via symlink`, and print the surface that was searched. A search that stops at a budget or is refused somewhere exits 3; a finished search that finds no name exits 0, because a watch outlives its name. |
+| `-paths-all` | list every name found instead of the first one per inode (hard links). Requires `-paths`. |
+| `-paths-budget N`, `-paths-root DIR[,DIR]` | bound the name search by directory entries, or search these roots instead of every mount of the inode's device. Require `-paths`. |
 | `-min-watches N` | list only processes holding at least N watches; totals, headroom and the "other process(es)" count still cover everyone, and the hidden rows are counted in a line of their own |
 | `-budget-procs N`, `-budget-fds N` | bound the walk (defaults in `-h`); a budget that stops the scan makes every total a **lower bound** and the exit code 3 |
 
@@ -84,10 +114,10 @@ Two flags narrow the detail without changing the account:
 
 | code | meaning |
 |---|---|
-| 0 | the answer is whole: every limit read, every process of the UID read in full, and — with `-want` — the path fits |
+| 0 | the answer is whole: every limit read, every process of the UID read in full, and — with `-want` — the path fits; `-paths` found a name or finished without one |
 | 1 | `-want` only: the path does not fit. This is a definite answer, so it is not 2 |
 | 2 | the command itself was wrong |
-| 3 | part of the answer is missing (a limit unreadable, a process we could not read, a budget that stopped the scan, or a path we could not resolve) |
+| 3 | part of the answer is missing (a limit unreadable, a process we could not read, a budget that stopped the scan, a path we could not resolve, or a name search that stopped at its budget or was refused) |
 
 `3` is not a warning about the machine; it is a statement about this report. A
 total with gaps is a lower bound, and a lower bound reads as headroom if you print
@@ -111,9 +141,12 @@ Zero third-party dependencies: the build needs nothing but a Go toolchain.
 
 - **It does not raise any limit.** No `sysctl` suggestions, no writes. A tool that
   changes the machine while explaining it cannot be trusted about the explanation.
-- **It does not resolve watches to paths yet.** It reports the inode and device the
-  kernel prints; turning an inode into a path needs a walk with a budget, and a
-  walk that quietly gives up is how tools start lying.
+- **`-paths` does not promise the list is complete.** It searches the mounts of
+  the inode's device (or the roots you name) and prints that surface. A hard link
+  on a mount it did not walk, a bind mount added after the search, or an inode
+  reachable only through a directory it was not allowed to read are all outside
+  the claim — and the report says which of those applied rather than rounding the
+  list up to "the paths".
 - **`-want` does not prove the watch will be accepted.** `fits` is a statement
   about the budget and about the watches that exist now. It does not call
   `inotify_add_watch`: another process can take the last slot between the answer
