@@ -46,6 +46,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	budgetProcs := fs.Int("budget-procs", procscan.DefaultMaxProcesses, "stop after this many process entries")
 	budgetFDs := fs.Int("budget-fds", procscan.DefaultMaxFDsPerProc, "stop reading a process after this many descriptors")
 	wantPath := fs.String("want", "", "answer whether this path fits the uid's inotify budget: fits (0), blocked (1), unknown (3)")
+	showPaths := fs.Bool("paths", false, "resolve every watch to the pathname(s) of its inode, and say how each name was established")
+	pathsAll := fs.Bool("paths-all", false, "with -paths: list every name found, not just the first one per inode")
+	pathsBudget := fs.Int("paths-budget", procscan.DefaultMaxEntries, "with -paths: stop the search after this many directory entries")
+	pathsRoot := fs.String("paths-root", "", "with -paths: search these comma-separated roots instead of every mount of the inode's device")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -67,6 +71,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if *budgetFDs <= 0 {
 		say(stderr, "watchwhy: -budget-fds must be positive (a scan that reads nothing answers nothing)\n")
+		return exitUsage
+	}
+	// Flags that only shape another flag's output are usage errors on their own:
+	// accepting -paths-all without -paths would be accepting a request that
+	// changes nothing, and the user would think the names were listed.
+	if !*showPaths && (*pathsAll || *pathsRoot != "") {
+		say(stderr, "watchwhy: -paths-all and -paths-root only mean something with -paths\n")
+		return exitUsage
+	}
+	if *pathsBudget <= 0 {
+		say(stderr, "watchwhy: -paths-budget must be positive (a search that reads nothing finds nothing)\n")
 		return exitUsage
 	}
 
@@ -103,6 +118,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		verdict = &got
 		v.want = verdict
 	}
+	// The search runs after the scan, and only when asked: it reads a
+	// filesystem, which is a different order of cost from reading /proc.
+	if *showPaths {
+		pv, perr := resolvePaths(procscan.KeysOf(scan), *pathsRoot, *pathsAll, *pathsBudget)
+		if perr != nil {
+			say(stderr, "watchwhy: %v\n", perr)
+			return exitIncomplete
+		}
+		v.paths = pv
+	}
 	if err := render(stdout, lim, scan, v); err != nil {
 		say(stderr, "watchwhy: %v\n", err)
 		return exitIncomplete
@@ -111,6 +136,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return wantExit(*verdict)
 	}
 	if !lim.AllKnown() || !scan.Complete() {
+		return exitIncomplete
+	}
+	if v.paths != nil && v.paths.incomplete() {
 		return exitIncomplete
 	}
 	return exitOK
@@ -165,6 +193,7 @@ func (p *printer) printf(format string, args ...any) {
 type view struct {
 	minWatches int
 	want       *want.Verdict
+	paths      *pathsView
 }
 
 func render(w io.Writer, lim limits.Limits, scan procscan.Result, v view) error {
@@ -229,6 +258,9 @@ func render(w io.Writer, lim limits.Limits, scan procscan.Result, v view) error 
 	if v.want != nil {
 		renderWant(p, *v.want)
 	}
+	if v.paths != nil {
+		renderPaths(p, v.paths)
+	}
 	// Flush is the last chance to learn that the output did not fit: tabwriter
 	// only reports a write error here.
 	if err := tw.Flush(); err != nil {
@@ -237,7 +269,7 @@ func render(w io.Writer, lim limits.Limits, scan procscan.Result, v view) error 
 	if p.err != nil {
 		return p.err
 	}
-	return caveats(w, lim, scan)
+	return caveats(w, lim, scan, v.paths)
 }
 
 // identityNotes names the processes whose effective UID is not the one that
@@ -279,7 +311,7 @@ func headroom(p *printer, v limits.Value, used int, what string) {
 // caveats prints what makes the numbers above less than literal. Always printed
 // when non-empty, because a reader who stops after the table would otherwise
 // believe a lower bound is a total.
-func caveats(w io.Writer, lim limits.Limits, scan procscan.Result) error {
+func caveats(w io.Writer, lim limits.Limits, scan procscan.Result, pv *pathsView) error {
 	var lines []string
 	for _, problem := range lim.Problems() {
 		lines = append(lines, "limit unreadable -> "+problem)
@@ -295,6 +327,7 @@ func caveats(w io.Writer, lim limits.Limits, scan procscan.Result) error {
 	for _, g := range scan.Gaps {
 		lines = append(lines, fmt.Sprintf("pid %d unreadable -> %s", g.PID, g.Reason))
 	}
+	lines = append(lines, pathsCaveats(pv)...)
 	if len(lines) == 0 {
 		return nil
 	}
@@ -304,4 +337,28 @@ func caveats(w io.Writer, lim limits.Limits, scan procscan.Result) error {
 		p.printf("  %s\n", line)
 	}
 	return p.err
+}
+
+// pathsCaveats lists what the search could not cover. A refusal is named with its
+// path so the reader can go and get the permission; a vanishing entry is only
+// counted, because on a live machine it is churn and printing a hundred paths
+// would bury the one line that matters.
+func pathsCaveats(pv *pathsView) []string {
+	if pv == nil || pv.empty {
+		return nil
+	}
+	var lines []string
+	for _, b := range pv.walk.Blind {
+		if !b.Denied {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("paths: cannot read %s -> %s", b.Path, b.Reason))
+	}
+	if n := pv.walk.Vanished(); n > 0 {
+		lines = append(lines, fmt.Sprintf("paths: %d entr(y/ies) were gone when the search reached them", n))
+	}
+	if pv.walk.Truncated {
+		lines = append(lines, fmt.Sprintf("paths: stopped at the %d-entry budget; the name lists are a lower bound", pv.walk.Limit))
+	}
+	return lines
 }

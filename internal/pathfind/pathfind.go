@@ -7,10 +7,10 @@
 //     a refusal elsewhere in the walk cannot un-measure it, so this answer stays
 //     named even when the walk was incomplete. What it may be missing is stated
 //     in More, not by downgrading the answer.
-//   - no name, and we looked everywhere: not-found. This is a real answer, and on
-//     this tool it usually means the inode has no directory entry left — a watch
-//     outlives the name it was added to, so a deleted-and-watched path is a
-//     normal state, not a bug in the search.
+//   - no name, and the search covered everything it was scoped to: not-found.
+//     This is a real answer, and on this tool it usually means the inode has no
+//     directory entry left — a watch outlives the name it was added to, so a
+//     deleted-and-watched path is a normal state, not a bug in the search.
 //   - no name, and we did not look everywhere: unresolved, split into "we stopped
 //     at the budget" and "we were refused". Two sentences, because one is a limit
 //     the user can raise with a flag and the other is a permission they have to
