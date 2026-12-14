@@ -241,6 +241,58 @@ object and is reported as such. This is not a cosmetic label: deleting the alias
 leaves the watch alone, deleting the direct name leaves the watch pointing at an
 unlinked inode.
 
+### 2.10 What one real `add_watch` can and cannot prove
+
+The trial is four calls and no read: `inotify_init1(IN_CLOEXEC)`,
+`inotify_add_watch(path, IN_ALL_EVENTS)`, `inotify_rm_watch`, `close`. The mask
+changes neither the cost nor the permission of the call, so the probe asks for
+everything — what the code being debugged would ask for.
+
+Three measurements on this machine, each of which changed the design:
+
+**A second instance watches an inode somebody already watches.**
+
+```
+add /tmp/p/data/f        wd=1  ok
+add /tmp/p/data/f again  wd=1  ok      <- same watch descriptor
+```
+
+This is why a grant may never be read as `fits`. `fits` claims two things — there
+is room, and nobody watches this inode — and a grant only shows the first, from
+the one angle of a brand new instance. The kernel has no opinion about who else
+holds a watch, and hands back the same descriptor for the same pair.
+
+**The refusals are distinguishable.**
+
+```
+add /tmp/p/nope       ENOENT   no such file or directory
+add /tmp/p/data/f/x   ENOTDIR  not a directory
+```
+
+Two different sentences for the reader: one says the path is gone, the other
+says a component is not a directory. Neither is a statement about the budget.
+
+**The instance limit is reachable, and it is not the watch limit.**
+
+```
+init1 failed at #8173: too many open files     (max_user_instances = 8192)
+```
+
+Half a second to spend a whole UID's instance budget, and the nineteen missing
+slots are the host root's processes — the same "containers share the UID's
+budget" fact as §2.1, now visible from the other side. `EMFILE` here is the
+instance limit; `ENFILE` would be the machine's file table, which is a different
+file and a different fix.
+
+**What could not be produced here, and therefore is not claimed:** a real
+`ENOSPC` from `add_watch`. `max_user_watches` is 1048576 on this machine;
+`/proc/sys/fs/inotify` is a read-only mount in the container; `docker run
+--sysctl fs.inotify.max_user_watches=1` is rejected (`sysctl '...' is not
+allowed`); and `unshare -U` is blocked by the container's seccomp profile. The
+`ENOSPC` branch is therefore covered by classification tests over a fake kernel
+that fails on demand, and this document says so instead of implying the refusal
+was observed.
+
 ## 3. Decisions
 
 ### 3.1 Unknown is not zero, and neither is a guess
@@ -432,6 +484,53 @@ Three bounds are stated rather than assumed:
    sections; `-want`'s definite answer owns the exit code, because a measured hit
    is a measurement about the budget, not about the names.
 
+### 3.10 `-probe`: a measurement may only make the answer more conservative
+
+The ledger is an account of a moment. `-probe` replaces one guess — "the numbers
+say there is room" — with one call, and the rule for folding it in is a single
+direction:
+
+| trial | may it move the verdict? |
+|---|---|
+| granted | confirms `fits`; can retire the instance caveat it just falsified; **never** turns `blocked` into `fits` |
+| refused with `ENOSPC` | yes: `fits` becomes `blocked`, because the kernel refused the exact call |
+| refused with anything else | no: a permission error, a vanished path and a bad path shape are about the call, not about the budget |
+| no evidence | no, by definition: an instance we could not open asked nothing |
+
+The first row's prohibition is measured, not stylistic (§2.10): a second instance
+gets a watch on an inode somebody else is holding, with the same watch
+descriptor. Reading that as `fits` would invert the tool's headline answer — so a
+grant under a `blocked` verdict prints a note saying what it cannot answer, and
+the verdict does not move.
+
+The second row is the only place a refusal is allowed to overturn an account, and
+only because `ENOSPC` has exactly one meaning in this interface. Every other
+errno gets a sentence that says so, and the verdict stays the ledger's: a reader
+who sees `fits` above "refused (EACCES)" must not conclude that the budget is
+spent, because the call never reached the budget.
+
+**When the two measurements disagree, both are printed.** A spent ledger and a
+granted trial are two true statements about two moments: watches were released
+between the scan and the call. The verdict stays `blocked` (the direction rule),
+and a note says the totals above are a snapshot. Preferring either statement
+alone would produce a report that is internally consistent and wrong.
+
+**`-probe` refuses to answer for another UID.** The trial runs under this
+process's credentials, and inotify is charged to a real UID (§2.1), so
+`-uid 1000 -probe` would measure root's ability and label it 1000's. That is the
+mistake the whole tool exists to prevent, arriving through a flag; it is a usage
+error (exit 2), not a caveat to print. The report also prints the UID the trial
+ran as, so the refusal is checkable from the output.
+
+**`-probe` needs `-want`.** A flag that shapes another flag's output and does
+nothing alone is a lie about what it does (the same rule as `-paths-all`).
+
+**The trial does not enter the ledger.** It runs after the scan, and its
+descriptor is therefore not counted — the printed line says so, because a reader
+who wondered whether "instances in use" already includes the probe would be
+right to wonder. A test asserts the whole ledger section is byte-identical with
+and without `-probe`.
+
 ## 4. What this tool refuses to do
 
 - **Raise limits.** No sysctl advice, no writes to `/proc/sys`. The tool explains;
@@ -450,9 +549,11 @@ Three bounds are stated rather than assumed:
   `Stat` does the same, so `-want` cannot compare a zero target against an empty
   table and call it a fit.
 - **Promise that a watch would succeed.** `fits` is a statement about the budget
-  and about the watches that exist *now*. It is not a trial `add_watch`: between
-  the answer and the call, another process can take the last slot — and only a
-  real `inotify_add_watch` would know. That is `-probe`, and it is not built yet.
+  and about the watches that exist *now*. `-probe` makes one real
+  `inotify_add_watch`, and even its grant is a statement about one moment and one
+  process: the next caller can still lose the race, and a grant says nothing
+  about who else holds the inode. What the trial adds is one fewer guess, not a
+  reservation.
 
 ## 5. Verification
 
@@ -478,6 +579,19 @@ Three bounds are stated rather than assumed:
   the report must name that PID. Every fixture that claims a watch on a path
   takes the device and inode from `stat(2)` of a file that exists — a hand-written
   device number would make the fixture agree with a bug in the comparison.
+- `-probe` is verified two ways, because either one alone is a lie. The
+  classification (which errno means which sentence) is driven by a fake kernel
+  that fails on demand, including the branches this machine cannot produce
+  (§2.10: a real `ENOSPC` is one of them). The calls themselves are verified
+  against the real kernel: a real file gives `granted`, a missing path gives
+  `ENOENT`, a file used as a directory gives `ENOTDIR`, and the descriptor count
+  of the test process is *equal* before and after each of the three — a probe
+  that leaked a descriptor would be spending the budget it was asked about.
+- The probe's direction rule has its own reverse assertions: a grant must not
+  turn `blocked` into `fits` (the fixture holds the watch with a real kernel
+  grant underneath it), must not turn `unknown` into `fits`, and must not move a
+  verdict at all when the trial never happened. At the command level, the ledger
+  section is compared byte-for-byte between a run with and without `-probe`.
 - The reverse assertions for `-want` are the ones that matter: the same inode on
   another device is not a hit; a hit plus a gap is still `blocked`; a gap without
   a hit is never `fits`; `-min-watches` cannot hide the holder that makes the

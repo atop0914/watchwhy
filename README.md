@@ -49,6 +49,9 @@ headroom
 - **How much is left**, or that it is unknown — never a guessed zero.
 - **Whether one particular path fits**, with `-want <path>`: already watched
   (and by which process and descriptor), no room left in the limit, or unknown.
+- **Whether that is still true right now**, with `-probe`: one real
+  `inotify_add_watch`, removed again, so the answer is a call and not a
+  subtraction — and what it cannot tell you is printed next to it.
 
 One more flag answers a different question about the same budget:
 
@@ -70,6 +73,37 @@ Three answers, never four: `fits` (exit 0), `blocked` (exit 1), `unknown`
 watches this inode, the watch limit is spent, or the UID holds no instance and
 cannot open one. `unknown` means part of the walk or part of the limits was
 missing, and it is never rendered as a fit.
+
+`-probe` replaces one of those guesses with a call: it opens its own instance,
+attaches one watch, removes it, and closes the instance.
+
+```
+$ watchwhy -probe -want /etc/hostname
+...
+probe
+  as uid   0 (this process)
+  call     inotify_init1 + inotify_add_watch(IN_ALL_EVENTS) + inotify_rm_watch + close
+  result   granted
+  meaning  a watch was attached to this path and released again, so this process could add one at this moment
+  ledger   unchanged: the trial ran after the scan, so its own descriptor is not part of the numbers above
+```
+
+Three outcomes, not two — `granted`, `refused` (with the errno and the call that
+produced it), or `no evidence`, meaning no instance could be opened and nothing
+was learned. Only `ENOSPC` from `add_watch` is allowed to turn a `fits` into
+`blocked`. A permission error is a refusal of the *call*, not of the budget, and
+reporting it as "the limit is spent" would send you to change a sysctl that is
+not the problem.
+
+A grant never turns `blocked` into `fits`: a brand new instance can watch an inode
+somebody else is already holding — the kernel hands back the same watch
+descriptor — so a grant says nothing about who holds the path. When the kernel
+grants a watch the ledger said could not fit, both statements are printed, and the
+note says why: room was released between the scan and the trial.
+
+`-probe` runs under your own credentials, so it refuses (exit 2) to answer for a
+different `-uid`. Measuring root's ability and labelling it `1000`'s is the exact
+mistake this tool exists to prevent.
 
 `-paths` answers the other direction: the kernel gives each watch a device and an
 inode, never a path, so the names have to be searched for.
@@ -106,6 +140,7 @@ Two flags narrow the detail without changing the account:
 | `-paths` | resolve every watch to the pathnames of its inode, each labelled `direct` or `via symlink`, and print the surface that was searched. A search that stops at a budget or is refused somewhere exits 3; a finished search that finds no name exits 0, because a watch outlives its name. |
 | `-paths-all` | list every name found instead of the first one per inode (hard links). Requires `-paths`. |
 | `-paths-budget N`, `-paths-root DIR[,DIR]` | bound the name search by directory entries, or search these roots instead of every mount of the inode's device. Require `-paths`. |
+| `-probe` | with `-want`: make one real `inotify_add_watch` on the path and remove it again, reporting `granted`, `refused` (with the errno) or no evidence. Runs only as your own UID, never changes the ledger, and a grant can only make the answer more conservative. |
 | `-min-watches N` | list only processes holding at least N watches; totals, headroom and the "other process(es)" count still cover everyone, and the hidden rows are counted in a line of their own |
 | `-budget-procs N`, `-budget-fds N` | bound the walk (defaults in `-h`); a budget that stops the scan makes every total a **lower bound** and the exit code 3 |
 
@@ -115,7 +150,7 @@ Two flags narrow the detail without changing the account:
 | code | meaning |
 |---|---|
 | 0 | the answer is whole: every limit read, every process of the UID read in full, and — with `-want` — the path fits; `-paths` found a name or finished without one |
-| 1 | `-want` only: the path does not fit. This is a definite answer, so it is not 2 |
+| 1 | `-want` only: the path does not fit — either a measured holder, a spent limit, or a real `add_watch` refused with `ENOSPC`. This is a definite answer, so it is not 2 |
 | 2 | the command itself was wrong |
 | 3 | part of the answer is missing (a limit unreadable, a process we could not read, a budget that stopped the scan, a path we could not resolve, or a name search that stopped at its budget or was refused) |
 
@@ -127,7 +162,9 @@ it without saying so.
 flag", a script could not tell "pick another path" from "fix the command".
 `blocked` can arrive with an `incomplete` section underneath it when a gap was
 found: the hit was measured, and the gap means there may be more holders, so
-both sentences are printed rather than one being picked.
+both sentences are printed rather than one being picked. A `-probe` that was
+refused for permission, or that could not run, changes no exit code at all — it
+is not part of the answer, and the report says so next to it.
 
 ## Install
 
@@ -149,9 +186,9 @@ Zero third-party dependencies: the build needs nothing but a Go toolchain.
   list up to "the paths".
 - **`-want` does not prove the watch will be accepted.** `fits` is a statement
   about the budget and about the watches that exist now. It does not call
-  `inotify_add_watch`: another process can take the last slot between the answer
-  and your call, and only a real call would know. That is a separate, opt-in
-  probe, and it is not built yet.
+  `inotify_add_watch`; `-probe` does that once and undoes it, but a grant is still
+  a statement about one moment and one process — the next caller can lose the
+  race, and a grant says nothing about who already holds the inode.
 - **It cannot see a process the kernel will not open.** A watcher whose real UID
   differs from its effective one needs `CAP_SYS_PTRACE` to read — root in a default
   container does not have it. That process becomes a gap named by PID, not a zero.
