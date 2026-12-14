@@ -13,6 +13,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/atop0914/watchwhy/internal/limits"
+	"github.com/atop0914/watchwhy/internal/probe"
 	"github.com/atop0914/watchwhy/internal/procscan"
 	"github.com/atop0914/watchwhy/internal/want"
 )
@@ -50,6 +51,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	pathsAll := fs.Bool("paths-all", false, "with -paths: list every name found, not just the first one per inode")
 	pathsBudget := fs.Int("paths-budget", procscan.DefaultMaxEntries, "with -paths: stop the search after this many directory entries")
 	pathsRoot := fs.String("paths-root", "", "with -paths: search these comma-separated roots instead of every mount of the inode's device")
+	probeWanted := fs.Bool("probe", false, "with -want: make one real inotify_add_watch on the path, remove it again, and report what the kernel said")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -84,6 +86,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 		say(stderr, "watchwhy: -paths-budget must be positive (a search that reads nothing finds nothing)\n")
 		return exitUsage
 	}
+	// -probe asks the kernel a question about a path, and a path only exists
+	// here as -want's subject. Accepting it alone would accept a request whose
+	// output nobody would see.
+	if *probeWanted && *wantPath == "" {
+		say(stderr, "watchwhy: -probe needs -want: the trial is about one path, and -want names it\n")
+		return exitUsage
+	}
+	// The trial runs as this process. Asking about another UID and probing
+	// anyway would answer for the wrong account — the failure this whole tool
+	// is built around — so the combination is a malformed command, not a
+	// caveat to print.
+	if *probeWanted && *uid != os.Getuid() {
+		say(stderr, "%s", probeAsUID(*uid))
+		return exitUsage
+	}
 
 	// Resolve the asked-about path before walking the table: a path that cannot
 	// be resolved is not a budget question, and spending a full /proc scan to
@@ -115,6 +132,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	var verdict *want.Verdict
 	if asked {
 		got := want.Judge(target, scan, lim)
+		// The trial runs after the scan and after the judgment: after the scan
+		// so its own descriptor is not part of the ledger it is compared
+		// against, and after the judgment so a refusal cannot be mistaken for
+		// the input of one.
+		if *probeWanted {
+			got = want.ApplyProbe(got, probe.Once(target.Path))
+		}
 		verdict = &got
 		v.want = verdict
 	}

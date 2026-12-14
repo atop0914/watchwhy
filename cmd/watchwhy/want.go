@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 
+	"github.com/atop0914/watchwhy/internal/probe"
 	"github.com/atop0914/watchwhy/internal/want"
 )
 
@@ -30,6 +31,10 @@ func renderWant(p *printer, v want.Verdict) {
 			p.printf("  %d\t%d\t%d\t%#x\t%s\n", h.PID, h.FD, h.WD, h.Mask, h.Comm)
 		}
 	}
+	// The trial goes after the hits and before the caveat: it is a measurement
+	// about the verdict above it, and the last thing a reader sees should be the
+	// narrowest claim in the section.
+	renderProbe(p, v)
 	if v.Caveat != "" {
 		p.printf("\nnote\n  %s\n", v.Caveat)
 	}
@@ -58,6 +63,13 @@ func verdictSentence(v want.Verdict) string {
 		case want.ReasonNoInst:
 			return fmt.Sprintf("blocked — uid %d holds no inotify instance and the instance limit is full (%d of %d), so there is nothing to attach a watch to",
 				v.UID, v.InstLimit-v.InstLeft, v.InstLimit)
+		case want.ReasonProbeRefused:
+			// A refusal is not the ledger's claim: the two are printed with
+			// their own words because the reader fixes them differently — one
+			// by freeing watches, the other by looking at who took the room
+			// between the scan and the trial.
+			return fmt.Sprintf("blocked — a real inotify_add_watch on this path was refused (%s): the watch limit is spent at this moment%s",
+				probe.ErrnoName(v.Probe.Errno), probeLedgerGap(v))
 		}
 		return "blocked"
 	case want.Unknown:
@@ -73,6 +85,18 @@ func verdictSentence(v want.Verdict) string {
 		return "unknown"
 	}
 	return string(v.State)
+}
+
+// probeLedgerGap is the half-sentence that keeps a refusal from looking like an
+// agreement with the ledger. When the account above still shows room, the
+// refusal is contradicting it, and the reader has to be told that the room went
+// somewhere between the scan and the trial — otherwise the two numbers look
+// like the same claim said twice.
+func probeLedgerGap(v want.Verdict) string {
+	if !v.WatchKnown || v.WatchLeft <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(", while the account above still shows %d left", v.WatchLeft)
 }
 
 // wantExit turns a verdict into an exit code. The codes stay the same words as
