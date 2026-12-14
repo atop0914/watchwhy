@@ -44,6 +44,12 @@ const (
 	ReasonGaps    Reason = "gaps-in-walk"
 	ReasonStopped Reason = "walk-stopped"
 	ReasonLimits  Reason = "limits-unreadable"
+	// ReasonProbeRefused is the one reason that comes from a call rather than
+	// from a table: a real add_watch was refused with ENOSPC. It is separate
+	// from no-watch-room because the reader has to be able to tell "the account
+	// said the limit was spent" from "the account said there was room, and the
+	// kernel disagreed".
+	ReasonProbeRefused Reason = "probe-refused"
 )
 
 // Hit is one existing watch that covers the target: which process, which of its
@@ -81,6 +87,10 @@ type Verdict struct {
 	Unreadable  []string // limits that could not be read, already phrased
 
 	Caveat string
+	// Probe is what the opt-in trial add_watch observed, when one was run. It
+	// is a record and never a second opinion: the state above is the answer,
+	// and ApplyProbe is the only code allowed to change it because of this.
+	Probe *Probe
 }
 
 // Judge decides. Order matters and is the whole design:
