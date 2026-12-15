@@ -16,6 +16,11 @@ inotify limits        /proc/sys/fs/inotify
   max_user_instances  8192
   max_queued_events   16384
 
+environment
+  mount namespace    same as pid 1 (inode 4026532221)
+  limit writability  read-only — this tool will not change it either, and it cannot be changed here
+  user namespace     trivial (0 0 4294967295) — this uid shares the host's budget across containers
+
 subject uid         0
   instances in use  2
   watches in use    3
@@ -36,10 +41,25 @@ headroom
   `max_user_watches` fails `add_watch` with `ENOSPC`, `max_user_instances` fails
   `inotify_init` with `EMFILE`, and `max_queued_events` fails nothing at all — it
   drops events and leaves one `IN_Q_OVERFLOW` behind.
-- **Whose limit it is.** The budget belongs to a UID, not to a process, not to a
-  container, not to a user namespace. Every process of that UID on the machine —
-  including the ones in containers, including the ones a `sudo` started — draws
-  from the same two counters.
+- **Whose limit it is.** The budget belongs to a UID, not to a process. With the
+  trivial `0 0 4294967295` user-namespace mapping every process of that UID on
+  the machine — including ones in other containers, including ones a `sudo`
+  started — draws from the same two counters. Inside a non-trivial user
+  namespace the account is scoped to that namespace instead, and the
+  `environment` section says so.
+- **What surroundings the numbers were measured in.** The `environment` section
+  has three lines and each is three-valued:
+  - `mount namespace`: `same as pid 1` / `different from pid 1` / `unknown`
+    (compared by inode, never the link text). It never claims to be the host's
+    *initial* mount namespace: inside a container pid 1 is the container's init.
+  - `limit writability`: `writable` / `read-only` / `unknown`. The probe opens
+    the watch-limit file for writing once and closes it without writing a byte;
+    a read-only file is reported as read-only, with no suggestion to raise it.
+  - `user namespace`: `trivial` (`0 0 4294967295`) / `non-trivial` (a remapped
+    uid) / `unknown`. Only the trivial mapping says the UID shares the host's
+    budget across containers; a non-trivial mapping retracts that claim.
+  An unreadable file is printed as `unknown (<path>: <reason>)` — never as
+  `same`, `writable`, or a shared host budget.
 - **Who is holding them.** One line per process that actually holds a descriptor,
   with its watch count and instance count, read from `/proc/<pid>/fdinfo/<fd>`.
   Processes that hold nothing are counted but not listed.
@@ -166,6 +186,12 @@ both sentences are printed rather than one being picked. A `-probe` that was
 refused for permission, or that could not run, changes no exit code at all — it
 is not part of the answer, and the report says so next to it.
 
+The `environment` section is context, not part of the ledger: an unreadable
+environment file is rendered as `unknown` and does not by itself change the exit
+code. An unreadable limit file still exits 3 through the ledger's `incomplete`
+section — and its writability line also says `unknown`, because that same file
+could not be opened.
+
 ## Install
 
 ```
@@ -178,6 +204,9 @@ Zero third-party dependencies: the build needs nothing but a Go toolchain.
 
 - **It does not raise any limit.** No `sysctl` suggestions, no writes. A tool that
   changes the machine while explaining it cannot be trusted about the explanation.
+  The writability probe opens the limit file `O_WRONLY` once and closes it without
+  writing anything; when the file refuses writes the report says `read-only — this
+  tool will not change it either, and it cannot be changed here`.
 - **`-paths` does not promise the list is complete.** It searches the mounts of
   the inode's device (or the roots you name) and prints that surface. A hard link
   on a mount it did not walk, a bind mount added after the search, or an inode

@@ -30,11 +30,15 @@ Taken in `golang:1.25` on this machine (host kernel shared with the container).
 `max_user_instances` was 8192. Opening inotify instances as UID 0 inside a
 container succeeded **8173** times before failing with `EMFILE` — not 8192,
 because host processes running as root already held instances. A container does
-not get its own budget; it draws from the same one as everything else of that UID.
+not get its own budget; it draws from the same one as everything else of that UID
+— as long as `uid_map` is the host's trivial full-range mapping, which is what
+this container has (§2.11). A non-trivial user namespace has its own account and
+the environment section retracts this claim there.
 
 This is why `watchwhy` defaults to `-uid $(id -u)` and prints the UID in the
 report: "root is out of instances" and "my account is out of instances" are
-different sentences, and a container's root is the host's root.
+different sentences, and a container's root is the host's root while the mapping
+is trivial.
 
 ### 2.2 A descriptor's identity comes from `readlink`, not `fdinfo`
 
@@ -293,6 +297,39 @@ allowed`); and `unshare -U` is blocked by the container's seccomp profile. The
 that fails on demand, and this document says so instead of implying the refusal
 was observed.
 
+### 2.11 What the environment readings say, and where each was observed
+
+The `environment` section reports three facts the ledger's meaning depends on.
+Each has three answers, and each had a real "unknown" path too on this machine:
+
+| surroundings | measurement | observed |
+|---|---|---|
+| mount namespace | `stat(2)` follows `/proc/self/ns/mnt` and `/proc/1/ns/mnt` to the namespace object; compare `st_ino` | default container: both `4026532221` → `same as pid 1` |
+| | same run with `--network host` | still both `4026532221` — a different network namespace is not a different mount namespace |
+| | same run with `--pid=host` | `stat /proc/1/ns/mnt: permission denied` → `unknown` |
+| | `--privileged --pid=host` | self `4026532221`, pid 1 `4026532324` → `different from pid 1` |
+| limit writability | `open(O_WRONLY)` on `<sys>/max_user_watches`, close without writing | default container: the limit file refuses writes (`read-only`); `--privileged` container: the open succeeded (`writable`) |
+| user namespace | read `/proc/self/uid_map` | `         0          0 4294967295` → `trivial` |
+
+**The link text is not the identity.** `/proc/self/ns/mnt` is a symlink to
+`mnt:[4026532221]`. Comparing that printed string would look right and would not
+be an inode comparison; `stat(2)` follows it to the namespace object and returns
+`st_ino`, which is what the report compares. A zero inode is refused as an error
+instead of being compared equal to another zero.
+
+**`--network host` did not change the mount namespace.** It is a common shortcut
+to say a container is "on the host"; the mount namespace stayed the same inode,
+so the report correctly said `same as pid 1` for that run. Seeing a different
+mount namespace needed `--pid=host` *and* `--privileged` to let root stat pid 1's
+namespace entry; without the capability the read was `permission denied`, and
+the report said `unknown`.
+
+**A non-trivial `uid_map` was not produced here.** `unshare -U` and `unshare -m`
+both fail with `Operation not permitted` in this container. The non-trivial
+state is covered by fixtures (`0 1000 1`), and this document does not claim it
+was observed on a real user namespace; what *was* observed is the trivial
+mapping on every real run above.
+
 ## 3. Decisions
 
 ### 3.1 Unknown is not zero, and neither is a guess
@@ -531,10 +568,62 @@ who wondered whether "instances in use" already includes the probe would be
 right to wonder. A test asserts the whole ledger section is byte-identical with
 and without `-probe`.
 
+### 3.11 `environment`: three surroundings, three values each, no claim the read cannot support
+
+The section is printed unconditionally right after the limits and has exactly
+three lines. All paths derive from `-proc` and `-sys` (`<proc>/self/ns/mnt`,
+`<proc>/1/ns/mnt`, `<proc>/self/uid_map`, `<sys>/max_user_watches`), so tests
+produce same/different/unknown with fixture files instead of asking the real
+`/proc` for a state it may not be in.
+
+| reading | states | rule |
+|---|---|---|
+| mount namespace | `same as pid 1` / `different from pid 1` / `unknown (<reason>)` | compare stat inodes; any stat error → unknown; never prints "initial" |
+| limit writability | `writable` / `read-only` / `unknown (<reason>)` | one `O_WRONLY` open, immediately closed, never written; `EROFS`/`EACCES`/`EPERM` → read-only; missing file or I/O error → unknown |
+| user namespace | `trivial` / `non-trivial` / `unknown (<reason>)` | only a single line `0 0 4294967295` is trivial; any other valid mapping is non-trivial; empty, malformed or read error → unknown |
+
+**No "initial namespace" claim.** Inside a container pid 1 is the container's
+init, so equality with it proves only equality with that process, not the
+host's first mount namespace. The sentence says "same as pid 1" or "different
+from pid 1", never "initial".
+
+**Read-only says what the tool will not do, and gives no advice.** The sentence
+is `read-only — this tool will not change it either, and it cannot be changed
+here`. It is asserted to contain no wording suggesting the value can be raised
+or set. When the file is writable the sentence is still `this tool will not
+write it`: the probe's open is closed without a write, and a test compares the
+file bytes before and after.
+
+**The host-budget claim is conditional on `uid_map`.** `trivial` prints `this
+uid shares the host's budget across containers`; `non-trivial` retracts it — the
+account is scoped to that namespace, not the host's; `unknown` makes no claim in
+either direction. The same rule reaches the `headroom` line for an unreadable
+limit: its former "shared by uid, across containers" wording now follows the
+same three states (`shared by uid, across containers` / `charged inside this
+user namespace` / `shared by uid; whether containers share it is unknown`).
+
+**Unknown is printed, not rounded.** An unreadable environment file is
+`unknown (<path>: <reason>)`. A test asserts the output for an unreadable
+namespace contains no `same`, and the output for an unreadable `uid_map`
+contains neither `shares the host's budget` nor `trivial`.
+
+**Environment is context, not part of the ledger.** Its unknowns do not change
+the exit code by themselves. An unreadable *limit* still exits 3 through the
+ledger's `incomplete` section; its writability line then says `unknown` too,
+because the same file could not be opened.
+
 ## 4. What this tool refuses to do
 
 - **Raise limits.** No sysctl advice, no writes to `/proc/sys`. The tool explains;
-  changing the machine is a separate decision with separate consequences.
+  changing the machine is a separate decision with separate consequences. The
+  writability probe opens the limit file `O_WRONLY` once and closes it without
+  writing a byte — even when that open succeeds, the report says this tool will
+  not write it.
+- **Claim an initial namespace or assume a host budget.** The mount-namespace
+  line only compares inodes and reports same/different from pid 1, never
+  "initial"; the shared-host-budget statement is made only for the trivial
+  `0 0 4294967295` uid mapping, and is retracted for a non-trivial or unreadable
+  one.
 - **Promise that a name list is complete.** `-paths` searches the mounts of the
   inode's device, or the roots you name, and prints that surface. It does not
   promise there is no other name: a hard link on a mount it did not walk, a bind
@@ -608,3 +697,18 @@ and without `-probe`.
   searched roots are disclosed" looked for the root's text anywhere in the
   section, and the watched path contains the root as a prefix, so deleting the
   disclosure line left it green. It now reads that one line.
+- The environment section is verified through fixtures whose states come from
+  the filesystem: a hard link makes `proc/self/ns/mnt` and `proc/1/ns/mnt` share
+  an inode (`same`), two files differ (`different`), a missing file is `unknown`;
+  `uid_map` covers trivial, non-trivial and malformed/unreadable; the `sys`
+  fixture covers writable and a missing limit file covers unknown.
+- The environment reverse assertions are the ones that matter: an unreadable
+  namespace prints no `same`; an unreadable `uid_map` prints neither `shares the
+  host's budget` nor `trivial`; a non-trivial mapping retracts the host-budget
+  claim and switches the unreadable-limit headroom scope; a read-only sentence
+  contains no wording suggesting the limit can be raised; a complete ledger with
+  unreadable environment files still exits 0; the probe writes nothing (the file
+  bytes are compared before and after).
+- Real-machine evidence for the three surroundings is in §2.11: default
+  container `same`/`read-only`/`trivial`; `--network host` still `same`;
+  `--pid=host` `unknown`; `--privileged --pid=host` `different`/`writable`.
