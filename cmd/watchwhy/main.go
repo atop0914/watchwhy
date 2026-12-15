@@ -128,6 +128,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		say(stderr, "watchwhy: %v\n", err)
 		return exitIncomplete
 	}
+	// The surroundings are read after the scan: the env section is context for
+	// the ledger, and a table that could not be read still prints no report at
+	// all (the error return above).
+	e := readEnvironment(*procRoot, *sysDir)
 	v := view{minWatches: *minWatches}
 	var verdict *want.Verdict
 	if asked {
@@ -152,7 +156,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		v.paths = pv
 	}
-	if err := render(stdout, lim, scan, v); err != nil {
+	if err := render(stdout, lim, e, scan, v); err != nil {
 		say(stderr, "watchwhy: %v\n", err)
 		return exitIncomplete
 	}
@@ -220,19 +224,21 @@ type view struct {
 	paths      *pathsView
 }
 
-func render(w io.Writer, lim limits.Limits, scan procscan.Result, v view) error {
+func render(w io.Writer, lim limits.Limits, e environment, scan procscan.Result, v view) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	p := &printer{w: tw}
 	p.printf("inotify limits\t%s\n", lim.Dir)
 	p.printf("  %s\t%s\n", limits.MaxUserWatches, lim.Watch.String())
 	p.printf("  %s\t%s\n", limits.MaxUserInstances, lim.Inst.String())
 	p.printf("  %s\t%s\n", limits.MaxQueuedEvents, lim.Queue.String())
+	renderEnvironment(p, e)
 	p.printf("\nsubject uid\t%d\n", scan.UID)
 	p.printf("  instances in use\t%d\n", scan.InstanceCount())
 	p.printf("  watches in use\t%d\n", scan.WatchCount())
 	p.printf("\nheadroom\n")
-	headroom(p, lim.Inst, scan.InstanceCount(), "instance")
-	headroom(p, lim.Watch, scan.WatchCount(), "watch")
+	scope := budgetScope(e.User)
+	headroom(p, lim.Inst, scan.InstanceCount(), "instance", scope)
+	headroom(p, lim.Watch, scan.WatchCount(), "watch", scope)
 	// Everything below counts from the unfiltered holder list: the filter is a
 	// view of the detail, and the detail is where a reader looks for the culprit.
 	holders := scan.Holders()
@@ -316,10 +322,10 @@ func identityNotes(p *printer, holders []procscan.Process) {
 	}
 }
 
-func headroom(p *printer, v limits.Value, used int, what string) {
+func headroom(p *printer, v limits.Value, used int, what, scope string) {
 	if !v.Known {
 		// Zero is not a headroom, and neither is a guessed limit.
-		p.printf("  %s\tshared by uid, across containers (limit %s)\n", what, v.String())
+		p.printf("  %s\t%s (limit %s)\n", what, scope, v.String())
 		return
 	}
 	left := v.Number - used
