@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/atop0914/watchwhy/internal/fdinfo"
+	"github.com/atop0914/watchwhy/internal/procscan"
+	"github.com/atop0914/watchwhy/internal/repeat"
 )
 
 // byPathSection edits out the by-path part of the report. The ledger above and
@@ -261,6 +263,63 @@ func TestByPathBudgetStopSaysLowerBoundAndExitsThree(t *testing.T) {
 	}
 	if !strings.Contains(section, "watches 3, instances 3, processes 2") {
 		t.Fatalf("a name-search budget changed the watch counts:\n%s", section)
+	}
+}
+
+func TestByPathShowsSymlinkAsAnAliasNotADirectName(t *testing.T) {
+	_, real, watched := pathTree(t)
+	link := filepath.Join(real, "data", "alias.txt")
+	if err := os.Symlink(watched, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	fixture := writeFixture(t, watching(t, watched))
+	out, errOut, code := runByPath(t, fixture, real, "-paths-all")
+	if code != exitOK {
+		t.Fatalf("exit %d, want 0; stderr %q\n%s", code, errOut, out)
+	}
+	section := byPathSection(t, out)
+	if !strings.Contains(section, "watches 1, instances 1, processes 1") {
+		t.Fatalf("the symlink fixture did not produce one single-watch group:\n%s", section)
+	}
+	var sawLink, sawDirect bool
+	for _, line := range strings.Split(section, "\n") {
+		if !strings.Contains(line, "name") {
+			continue
+		}
+		if strings.Contains(line, link) {
+			sawLink = true
+			if !strings.Contains(line, "via symlink") {
+				t.Fatalf("the symlink name was not marked via symlink: %q", line)
+			}
+		}
+		if strings.Contains(line, watched) {
+			sawDirect = true
+			if !strings.Contains(line, "direct") || strings.Contains(line, "via symlink") {
+				t.Fatalf("the real file name is not marked direct: %q", line)
+			}
+		}
+	}
+	if !sawLink || !sawDirect {
+		t.Fatalf("missing name lines (link=%v direct=%v):\n%s", sawLink, sawDirect, section)
+	}
+}
+
+// TestRenderByPathWithoutAnswerIsNamed is the defensive edge: if a caller ever
+// builds groups without path answers, the section says it did not search
+// instead of presenting the inode as unnamed.
+func TestRenderByPathWithoutAnswerIsNamed(t *testing.T) {
+	var buf strings.Builder
+	p := &printer{w: &buf}
+	rep := repeat.Report{Groups: []repeat.Group{{
+		Key: procscan.Key{Dev: 1, Ino: 2}, Watches: 1, Instances: 1, Processes: 1,
+		Holders: []repeat.Holder{{PID: 7, FD: 4, WD: 1, Comm: "x"}},
+	}}, Watches: 1}
+	renderByPath(p, rep, 4242, true, procscan.Walk{})
+	if p.err != nil {
+		t.Fatalf("render error: %v", p.err)
+	}
+	if !strings.Contains(buf.String(), "not searched") {
+		t.Fatalf("a group without a path answer was not disclosed:\n%s", buf.String())
 	}
 }
 
