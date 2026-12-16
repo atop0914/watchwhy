@@ -15,6 +15,7 @@ import (
 	"github.com/atop0914/watchwhy/internal/limits"
 	"github.com/atop0914/watchwhy/internal/probe"
 	"github.com/atop0914/watchwhy/internal/procscan"
+	"github.com/atop0914/watchwhy/internal/repeat"
 	"github.com/atop0914/watchwhy/internal/want"
 )
 
@@ -51,6 +52,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	pathsAll := fs.Bool("paths-all", false, "with -paths: list every name found, not just the first one per inode")
 	pathsBudget := fs.Int("paths-budget", procscan.DefaultMaxEntries, "with -paths: stop the search after this many directory entries")
 	pathsRoot := fs.String("paths-root", "", "with -paths: search these comma-separated roots instead of every mount of the inode's device")
+	byPath := fs.Bool("by-path", false, "with -paths: group every watch by watched inode (watches, instances, processes, holders)")
 	probeWanted := fs.Bool("probe", false, "with -want: make one real inotify_add_watch on the path, remove it again, and report what the kernel said")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
@@ -78,8 +80,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// Flags that only shape another flag's output are usage errors on their own:
 	// accepting -paths-all without -paths would be accepting a request that
 	// changes nothing, and the user would think the names were listed.
-	if !*showPaths && (*pathsAll || *pathsRoot != "") {
-		say(stderr, "watchwhy: -paths-all and -paths-root only mean something with -paths\n")
+	if !*showPaths && (*pathsAll || *pathsRoot != "" || *byPath) {
+		say(stderr, "watchwhy: -paths-all, -paths-root and -by-path only mean something with -paths\n")
 		return exitUsage
 	}
 	if *pathsBudget <= 0 {
@@ -155,6 +157,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return exitIncomplete
 		}
 		v.paths = pv
+		if *byPath {
+			// Built from the whole scan, after the search: the groups are the
+			// answer, not a view of the ledger table.
+			rep := repeat.Build(scan, pv.answers)
+			v.byPath = &rep
+		}
 	}
 	if err := render(stdout, lim, e, scan, v); err != nil {
 		say(stderr, "watchwhy: %v\n", err)
@@ -222,6 +230,7 @@ type view struct {
 	minWatches int
 	want       *want.Verdict
 	paths      *pathsView
+	byPath     *repeat.Report
 }
 
 func render(w io.Writer, lim limits.Limits, e environment, scan procscan.Result, v view) error {
@@ -290,6 +299,9 @@ func render(w io.Writer, lim limits.Limits, e environment, scan procscan.Result,
 	}
 	if v.paths != nil {
 		renderPaths(p, v.paths)
+	}
+	if v.byPath != nil {
+		renderByPath(p, *v.byPath, scan.UID, scan.Complete(), v.paths.walk)
 	}
 	// Flush is the last chance to learn that the output did not fit: tabwriter
 	// only reports a write error here.
