@@ -152,6 +152,31 @@ link); `via symlink` is a name that **leads to** it, since `inotify_add_watch`
 follows links. Deleting the alias leaves the watch alone; deleting the direct name
 leaves the watch on an unlinked inode.
 
+`-by-path` (with `-paths`) transposes the watch table: one group per watched
+inode, with how many watch rows, how many descriptors and how many processes point
+at it, the name and its evidence, and every holder's `pid fd wd command`.
+
+```
+$ watchwhy -uid 0 -paths -by-path
+...
+by path
+  0:79 ino 560558  watches 3, instances 3, processes 2
+    name           /tmp/evdir/target.txt (direct)
+    pid            fd  wd  command
+    293            4   1   repeat
+    293            5   1   repeat
+    294            4   1   repeat
+```
+
+Three rows, three instances, two processes: one process watching the same inode
+through two instances counts twice as a watch row and twice as a descriptor, not
+once. Inode numbers are unique only per filesystem, so the group key is device
+**and** inode; two devices with the same inode number stay two groups. Groups are
+built from the whole scan — `-min-watches` still filters only the ledger table
+above — and a group with no name prints its reason (`not-found`, `budget-reached`,
+`look-denied`) rather than an empty line. A complete scan with no watches is
+printed as `zero watches`; an incomplete scan says the groups are a lower bound.
+
 Two flags narrow the detail without changing the account:
 
 | flag | effect |
@@ -160,6 +185,7 @@ Two flags narrow the detail without changing the account:
 | `-paths` | resolve every watch to the pathnames of its inode, each labelled `direct` or `via symlink`, and print the surface that was searched. A search that stops at a budget or is refused somewhere exits 3; a finished search that finds no name exits 0, because a watch outlives its name. |
 | `-paths-all` | list every name found instead of the first one per inode (hard links). Requires `-paths`. |
 | `-paths-budget N`, `-paths-root DIR[,DIR]` | bound the name search by directory entries, or search these roots instead of every mount of the inode's device. Require `-paths`. |
+| `-by-path` | with `-paths`: group every watch by watched inode — `watches` (rows), `instances` (distinct `(pid, fd)`), `processes` (distinct pids), the name with its evidence, and each holder's `pid fd wd command`. Groups are built from the whole scan (not from the `-min-watches` view), keep the same exit codes as `-paths`, and say `zero watches` on a complete scan with none. Requires `-paths`. |
 | `-probe` | with `-want`: make one real `inotify_add_watch` on the path and remove it again, reporting `granted`, `refused` (with the errno) or no evidence. Runs only as your own UID, never changes the ledger, and a grant can only make the answer more conservative. |
 | `-min-watches N` | list only processes holding at least N watches; totals, headroom and the "other process(es)" count still cover everyone, and the hidden rows are counted in a line of their own |
 | `-budget-procs N`, `-budget-fds N` | bound the walk (defaults in `-h`); a budget that stops the scan makes every total a **lower bound** and the exit code 3 |

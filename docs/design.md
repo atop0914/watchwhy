@@ -612,6 +612,64 @@ the exit code by themselves. An unreadable *limit* still exits 3 through the
 ledger's `incomplete` section; its writability line then says `unknown` too,
 because the same file could not be opened.
 
+### 2.12 One inode watched many times: what a group actually counts
+
+Two real processes watched one real file in a container: process A opened two
+inotify instances (`fd 4 wd 1`, `fd 5 wd 1`), process B opened one (`fd 4 wd 1`).
+All three `add_watch` calls succeeded on the same inode.
+
+- The ledger said `instances in use 3` / `watches in use 3` with rows for both
+  pids. The by-path section said
+  `0:79 ino 560558  watches 3, instances 3, processes 2` and listed three holder
+  rows (`293 4 1`, `293 5 1`, `294 4 1`) with the file named `direct`.
+- **Every instance got `wd 1` for its first watch.** A watch descriptor is
+  per-instance, not global, so the same `wd` on three rows is normal and must not
+  be used to collapse them.
+- One instance adding the same inode twice returns the existing `wd` (§2.10), so
+  the kernel never prints two rows for the same `(instance, inode)`; three rows
+  here really are three instances.
+- The two processes both named their descriptor `4` (descriptor numbers are also
+  per-process): counting distinct fd numbers would say one instance. The pair
+  `(pid, fd)` is the instance identity.
+- A fixture with the same inode number on two devices (`dev` and `dev+0x100000`)
+  produced two separate one-watch groups; the unmounted device's group printed
+  `not-found`, while the real device's group named the file.
+
+### 3.12 `-by-path`: a group is a sum of measured rows, never a count of watchers
+
+`internal/repeat` is a pure package: it takes a scan and the path answers for
+that scan and returns groups; it reads no OS state.
+
+| field | rule |
+|---|---|
+| group key | `(device, inode)`; an inode number alone is not an identity, so same number on two devices is two groups |
+| `watches` | number of watch rows on the inode (one holder per row); never "one watcher" |
+| `instances` | distinct `(pid, fd)` pairs; two processes may both use fd 4 |
+| `processes` | distinct pids |
+| holders | ordered by `(pid, fd, wd)`; each row carries `pid fd wd mask command` |
+| groups | ordered by `watches desc`, `processes desc`, `device`, `inode` — a total order, so repeated runs diff cleanly |
+
+**The whole scan is used, never the `-min-watches` view.** Filtering the ledger
+table to empty must not shrink, hide or deny a group; the ledger's own hidden-row
+disclosure stays in place. A complete scan with no watches prints `zero watches`
+as the answer. An incomplete scan never prints `zero watches`: with no groups
+seen it says no watch was observed and the scan is incomplete, and with groups it
+prints a `lower bound` line on the section.
+
+**Names come from the same `-paths` search and keep its evidence.** A found name
+is marked `direct` or `via symlink`; an inode with no name prints its reason
+verbatim — `not-found` is an answer, `budget-reached` and `look-denied` are not —
+and the exit codes stay those of `-paths` plus the scan: 0 for a finished search
+with no name, 3 for a budget stop or a refusal, 3 for a truncated scan with the
+counts called a lower bound. A name-search budget leaves the watch counts
+unchanged; it only replaces the name with the reason.
+
+**`-by-path` without `-paths` is a usage error (exit 2, no stdout).** It shapes
+the same search output and has nothing to attach to on its own, the same rule as
+`-paths-all` and `-paths-root`. A group built without search answers (possible
+only when the library is called directly) prints `not searched` rather than
+looking like a nameless inode.
+
 ## 4. What this tool refuses to do
 
 - **Raise limits.** No sysctl advice, no writes to `/proc/sys`. The tool explains;
@@ -712,3 +770,12 @@ because the same file could not be opened.
 - Real-machine evidence for the three surroundings is in §2.11: default
   container `same`/`read-only`/`trivial`; `--network host` still `same`;
   `--pid=host` `unknown`; `--privileged --pid=host` `different`/`writable`.
+- `-by-path` is verified against real side effects: two child test processes
+  open three real inotify instances on one real file, and the report from the real
+  `/proc` must aggregate them to `watches 3, instances 3, processes 2` and list
+  each child's pid/fd/wd. The reverse assertions are the ones that matter: the
+  same inode number on two devices must stay two groups; two processes sharing fd
+  number 4 are two instances; `-min-watches` cannot change or hide a group; a
+  complete empty scan says `zero watches`; a budget-truncated scan says lower
+  bound and exits 3; a budget-truncated name search prints `budget-reached`, not
+  `not-found`; `-by-path` alone exits 2 with empty stdout.
