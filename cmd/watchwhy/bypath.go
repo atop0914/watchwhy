@@ -51,8 +51,11 @@ func renderGroupNames(p *printer, g repeat.Group, walk procscan.Walk) {
 		return
 	}
 	if len(g.Answer.Names) > 0 {
+		// The name and its evidence share the last cell on purpose: a
+		// tab-terminated long path would widen the fd column of the holder
+		// table below into something unreadable.
 		for _, f := range g.Answer.Names {
-			p.printf("    name\t%s\t%s\n", f.Path, evidenceLabel(f.Evidence))
+			p.printf("    name\t%s (%s)\n", f.Path, evidenceLabel(f.Evidence))
 		}
 		return
 	}
