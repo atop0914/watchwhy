@@ -225,6 +225,24 @@ func TestByPathBudgetStopSaysLowerBoundAndExitsThree(t *testing.T) {
 		t.Fatalf("the by-path section did not say the scan was incomplete:\n%s", section)
 	}
 
+	// Descriptor budget: pid 100 has fd 4 then fd 9, so reading one descriptor
+	// drops the second watch; pid 200 only has one and fits. The group is a
+	// lower bound of two watches, not the whole three, and says so.
+	out, _, code = runByPath(t, fixture, real, "-budget-fds", "1")
+	if code != exitIncomplete {
+		t.Fatalf("exit %d, want %d for a descriptor-truncated scan\n%s", code, exitIncomplete, out)
+	}
+	section = byPathSection(t, out)
+	if !strings.Contains(section, "lower bound") {
+		t.Fatalf("a descriptor-truncated scan did not mark the counts as a lower bound:\n%s", section)
+	}
+	if !strings.Contains(section, "watches 2, instances 2, processes 2") {
+		t.Fatalf("the group does not show the two watches that were read:\n%s", section)
+	}
+	if !strings.Contains(out, "pid 100: stopped at the 1-descriptor budget") {
+		t.Fatalf("the descriptor truncation is not named:\n%s", out)
+	}
+
 	// Search budget: the counts are exact, the name is not yet known — and the
 	// section prints the reason as budget-reached, not as not-found.
 	out, _, code = runByPath(t, fixture, real, "-paths-budget", "1")
