@@ -208,34 +208,67 @@ mismatch are all errors.
 
 ## Example
 
-```
-$ watchwhy -uid 0 -json -limits... (output excerpt below)
-```
+Real output from `watchwhy -json -uid 0` in the default container (exit 0):
 
-The real output is indented with two spaces and ends with a newline. A minimal
-document for a complete scan with no watches and all limits readable looks like
-this (other fields are always present as shown in the table):
-
-```
+```json
 {
   "schema_version": 1,
   "uid": 0,
   "limits": {
     "dir": "/proc/sys/fs/inotify",
-    "max_user_watches": { "value": 1048576, "error": null },
-    ...
+    "max_user_watches": {
+      "value": 1048576,
+      "error": null
+    },
+    "max_user_instances": {
+      "value": 8192,
+      "error": null
+    },
+    "max_queued_events": {
+      "value": 16384,
+      "error": null
+    }
   },
-  ...
+  "environment": {
+    "mount_namespace": {
+      "state": "same",
+      "self_inode": 4026532221,
+      "pid1_inode": 4026532221,
+      "error": null
+    },
+    "limit_writability": {
+      "state": "read-only",
+      "error": null
+    },
+    "user_namespace": {
+      "state": "trivial",
+      "mapping": "0 0 4294967295",
+      "error": null
+    }
+  },
+  "headroom": {
+    "instances_left": 8192,
+    "watches_left": 1048576,
+    "scope": "shared by uid, across containers"
+  },
   "ledger": {
     "complete": true,
+    "processes_read": 2,
     "instances_in_use": 0,
     "watches_in_use": 0,
     "holders": [],
     "holders_hidden": 0,
-    ...
+    "other_processes": 2,
+    "gaps": [],
+    "truncations": [],
+    "identity": []
   },
   "want": null,
   "paths": null,
   "by_path": null
 }
 ```
+
+The output is indented with two spaces and ends with a newline. This example is
+a complete document with all three optional sections unrequested (`null`) and
+every measured-empty list written as `[]`.

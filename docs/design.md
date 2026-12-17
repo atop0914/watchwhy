@@ -670,6 +670,74 @@ the same search output and has nothing to attach to on its own, the same rule as
 only when the library is called directly) prints `not searched` rather than
 looking like a nameless inode.
 
+### 2.13 The JSON document keeps the same null-versus-zero line
+
+The built binary was run inside the default container (`watchwhy -json -uid 0`,
+exit 0) and its output checked as one JSON object. Limits were `1048576 / 8192 /
+16384`, matching the text run of the same container; the ledger was
+`instances_in_use 0`, `watches_in_use 0`, `holders: []`, `gaps: []`,
+`truncations: []`, `identity: []`; the three unrequested sections were explicit
+`null`; `headroom` was `instances_left 8192`, `watches_left 1048576` with the
+same scope sentence as the text report; the environment states were `same`,
+`read-only`, `trivial` with their inodes and mapping present.
+
+On fixtures the states that cannot be produced on this machine's real `/proc`:
+
+- **Unreadable limit** (instance limit file removed): JSON has
+  `"max_user_instances": {"value": null, "error": "<path>: ..."}`, the readable
+  sibling still has its number, `headroom.instances_left` is `null`, and the
+  exit code is 3.
+- **Readable zero limit** (`max_queued_events` = `0`): `"value": 0,
+  "error": null` — the number 0, not null. The two encodings never swap.
+- **Complete scan with no watches** and `-paths -by-path`: counts are 0,
+  `holders`/`gaps`/`truncations`/`identity`/`answers`/`groups` are `[]`, and
+  `paths.walk` is `null` (no search ran because there was nothing to resolve).
+- **`-min-watches 2` over 3 watches / 3 instances / 2 processes**: totals stay
+  3 and 3, `holders` lists only the pid 100 row, `holders_hidden` is 1, and the
+  `by_path` group is still `watches 3, instances 3, processes 2`. With
+  `-min-watches 4` the list is `[]` and `holders_hidden` is 2 — the group stays.
+- **`-want`**: a blocked path carries `reason: "already-watched"`, one hit row
+  and numeric limits; a fits verdict has `reason: null` and `hits: []`; with
+  `-probe` granted the probe object has `call`/`errno`/`reason` null; an
+  unreadable watch limit makes `state: "unknown"`, `reason:
+  "limits-unreadable"`, `watch_limit`/`watch_left: null` and lists the limit in
+  `unreadable_limits`.
+
+### 3.13 `-json`: one measurement, two encodings
+
+`internal/jsonreport` builds the document from the same `limits.Limits`,
+`procscan.Result`, `want.Verdict`, path answers and `repeat.Report` the text
+renderer receives. The command computes the holder view once (`allHolders`,
+`shown`, `hidden`) and hands the same slices to both encoders, so `-min-watches`
+cannot filter one output differently from the other. The package touches no OS.
+
+| shape | rule |
+|---|---|
+| scalar that can be missing | pointer (`*int`, `*string`, `*uint64`) so `nil` encodes as `null` while a measured zero is a pointer to 0 |
+| unreadable limit | `value: null` and non-null `error`; readable limit has a number and `error: null` |
+| list field | always initialised non-nil (`make([]T, 0, n)`), because a nil slice encodes as `null` and would erase the difference between "not measured" and "measured empty" |
+| unrequested section | pointer field (`want`, `paths`, `by_path`) left nil, encoding as explicit `null`; no `omitempty` anywhere in the report structs |
+| `-min-watches` | totals are whole-scan; `holders` is the filtered view and `holders_hidden` discloses the rows left out; `by_path` is never filtered |
+| ordering | no maps in the document; every slice is in the order established by the scan, verdict or repeat package, so two runs are byte-identical |
+| exit code | `-json` only replaces the render call; the verdict/complete/limit/path exit logic below it is unchanged, and usage errors return before any output is written |
+| write failure | `json.Encoder.Encode` returns an error, reported on stderr and turned into exit 3, never 0 |
+
+**The schema document is a gate, not a description.** `docs/json-schema.md` holds
+one table between HTML comment markers. `internal/jsonschema` reflects over
+`jsonreport.Report` (nested structs, pointers, slices) into JSON paths and
+compares the two sets in both directions: a field with no row, a row with no
+field, a type mismatch and a nullability mismatch are all errors. The parser
+enforces a deliberately narrow syntax — exactly four cells per row, no `|`
+inside a cell (a pipe in a code span splits the row and is rejected), lowercase
+dotted paths, known type names, `yes`/`no` nullable, non-empty semantics,
+markers present, table non-empty. The document is read through
+`//go:embed`, and `CheckFS` turns a missing, unreadable or blank file into an
+error instead of an empty comparison. `make docs-check` runs the named test and
+requires its `--- PASS` line, because a renamed test would make `go test -run`
+exit 0 with "no tests to run". The reflection also rejects missing json tags,
+`omitempty`, `json:"-"`, duplicate paths and unsupported kinds (maps, pointer
+to slice), so a field cannot silently become optional.
+
 ## 4. What this tool refuses to do
 
 - **Raise limits.** No sysctl advice, no writes to `/proc/sys`. The tool explains;
@@ -770,6 +838,27 @@ looking like a nameless inode.
 - Real-machine evidence for the three surroundings is in §2.11: default
   container `same`/`read-only`/`trivial`; `--network host` still `same`;
   `--pid=host` `unknown`; `--privileged --pid=host` `different`/`writable`.
+- `-json` is verified on the same fixtures in every exit state: complete (0),
+  fits (0), blocked (1), budget-truncated (3) and unreadable-limit (3) produce
+  the same exit code with and without `-json`, and the text output still starts
+  as text. Usage errors with `-json` exit 2 and leave stdout empty. The
+  reverse assertions are the ones that matter: an unreadable limit is `null`
+  with an error while a readable zero is `0` (never the other way round);
+  a complete zero-watch scan encodes every list as `[]` and only `paths.walk`
+  as `null`, while unrequested `want`/`paths`/`by_path` are `null` rather than
+  zero-valued objects; `-min-watches` changes `holders` and `holders_hidden`
+  and nothing in the totals or the by-path group; a write failure exits
+  non-zero; two runs over the same fixture are byte-identical.
+- The JSON schema gate is verified in both directions: the real embedded
+  document matches `jsonreport.Report`, and breaking the document in one place
+  (missing row, invented row, wrong type, wrong nullability, a pipe inside a
+  cell, missing marker, empty semantics cell, invalid path) is an error. An
+  empty table, a filesystem with no document, a directory in place of the file,
+  a blank document and a nil filesystem all fail closed; untagged fields,
+  `omitempty`, ignored fields, duplicate paths, pointer-to-slice and maps are
+  rejected by reflection. The built binary was also run against the real
+  `/proc` of the container and its JSON validated by a container-side Go
+  checker against the text run (§2.13).
 - `-by-path` is verified against real side effects: two child test processes
   open three real inotify instances on one real file, and the report from the real
   `/proc` must aggregate them to `watches 3, instances 3, processes 2` and list

@@ -177,6 +177,59 @@ above — and a group with no name prints its reason (`not-found`, `budget-reach
 `look-denied`) rather than an empty line. A complete scan with no watches is
 printed as `zero watches`; an incomplete scan says the groups are a lower bound.
 
+## Machine-readable output
+
+`-json` prints the same report as one JSON object on stdout and changes nothing
+else — not the scan, not the measurements, and not the exit code (a blocked
+`-want` still exits 1, a partial report still exits 3, and a usage error still
+exits 2 with empty stdout). The rule it keeps as strictly as the text table:
+`null` means not measured (or not asked), while `0` and `[]` mean measured and
+empty. An unreadable limit is `{"value": null, "error": "..."}`; a limit read as
+zero is `{"value": 0, "error": null}`. Sections that were not requested (`want`,
+`paths`, `by_path`) are explicit `null` rather than fabricated zeroes.
+
+```json
+{
+  "schema_version": 1,
+  "uid": 0,
+  "limits": {
+    "dir": "/proc/sys/fs/inotify",
+    "max_user_watches": { "value": 1048576, "error": null },
+    "max_user_instances": { "value": 8192, "error": null },
+    "max_queued_events": { "value": 16384, "error": null }
+  },
+  "headroom": {
+    "instances_left": 8192,
+    "watches_left": 1048576,
+    "scope": "shared by uid, across containers"
+  },
+  "ledger": {
+    "complete": true,
+    "processes_read": 2,
+    "instances_in_use": 0,
+    "watches_in_use": 0,
+    "holders": [],
+    "holders_hidden": 0,
+    "other_processes": 2,
+    "gaps": [],
+    "truncations": [],
+    "identity": []
+  },
+  "want": null,
+  "paths": null,
+  "by_path": null
+}
+```
+
+`-min-watches` stays a view in JSON too: `ledger.instances_in_use` and
+`ledger.watches_in_use` are whole-scan totals, `ledger.holders` is the filtered
+list the text table shows, and `ledger.holders_hidden` says how many rows were
+left out. `by_path` is built from the whole scan and is never filtered. Array
+order is deterministic, so two runs over the same measurement are byte-identical,
+and a failed JSON write exits 3 rather than 0. The complete field table (with
+null semantics) lives in [`docs/json-schema.md`](docs/json-schema.md) and is
+checked against the Go struct by `make docs-check`.
+
 Two flags narrow the detail without changing the account:
 
 | flag | effect |
@@ -188,6 +241,7 @@ Two flags narrow the detail without changing the account:
 | `-by-path` | with `-paths`: group every watch by watched inode — `watches` (rows), `instances` (distinct `(pid, fd)`), `processes` (distinct pids), the name with its evidence, and each holder's `pid fd wd command`. Groups are built from the whole scan (not from the `-min-watches` view), keep the same exit codes as `-paths`, and say `zero watches` on a complete scan with none. Requires `-paths`. |
 | `-probe` | with `-want`: make one real `inotify_add_watch` on the path and remove it again, reporting `granted`, `refused` (with the errno) or no evidence. Runs only as your own UID, never changes the ledger, and a grant can only make the answer more conservative. |
 | `-min-watches N` | list only processes holding at least N watches; totals, headroom and the "other process(es)" count still cover everyone, and the hidden rows are counted in a line of their own |
+| `-json` | print the same measurements as one JSON object on stdout; exit codes are unchanged; `null` = not measured, `0` and `[]` = measured empty. Field table: [`docs/json-schema.md`](docs/json-schema.md) |
 | `-budget-procs N`, `-budget-fds N` | bound the walk (defaults in `-h`); a budget that stops the scan makes every total a **lower bound** and the exit code 3 |
 
 
@@ -257,3 +311,5 @@ Zero third-party dependencies: the build needs nothing but a Go toolchain.
 
 - [`docs/design.md`](docs/design.md) — the decisions, the measurements they came
   from, and the boundaries this tool refuses to cross.
+- [`docs/json-schema.md`](docs/json-schema.md) — every field of the `-json`
+  document, its type and when it is `null`.
