@@ -142,9 +142,6 @@ func ParseDocument(doc string) ([]Row, error) {
 		}
 		rows = append(rows, Row{Path: path, Type: typ, Nullable: nullable, Semantics: tl.cells[3]})
 	}
-	if len(rows) == 0 {
-		return nil, fmt.Errorf("schema table is empty")
-	}
 	return rows, nil
 }
 

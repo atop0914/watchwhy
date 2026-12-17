@@ -58,6 +58,18 @@ func TestBuildUnreadableLimitIsNullAndReadableZeroIsZero(t *testing.T) {
 	if rep.Headroom.InstancesLeft != nil {
 		t.Fatalf("headroom for an unreadable limit must be null, got %v", *rep.Headroom.InstancesLeft)
 	}
+
+	// An unreadable limit with no kernel text behind it still says why it has
+	// no value: the reason is never an empty string.
+	silent := Build(Input{Limits: limits.Limits{
+		Inst: limits.Value{Name: limits.MaxUserInstances, Known: false},
+	}})
+	if silent.Limits.MaxUserInstances.Value != nil {
+		t.Fatalf("unknown limit without text must not carry a number: %+v", silent.Limits.MaxUserInstances)
+	}
+	if silent.Limits.MaxUserInstances.Error == nil || *silent.Limits.MaxUserInstances.Error == "" {
+		t.Fatalf("unknown limit without text must carry a fallback reason: %+v", silent.Limits.MaxUserInstances)
+	}
 }
 
 // TestBuildZeroScanListsAreArraysAndUnrequestedSectionsAreNull is the second

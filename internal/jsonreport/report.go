@@ -372,9 +372,6 @@ func buildLedger(scan procscan.Result, all, shown []procscan.Process, hidden int
 		Truncations:    make([]Truncation, 0, len(scan.Truncations)),
 		Identity:       make([]Identity, 0),
 	}
-	if l.OtherProcesses < 0 {
-		l.OtherProcesses = 0
-	}
 	for _, p := range shown {
 		l.Holders = append(l.Holders, Holder{
 			PID:       p.PID,
