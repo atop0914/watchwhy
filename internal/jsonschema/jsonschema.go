@@ -223,10 +223,10 @@ func walkStruct(t reflect.Type, prefix string, out *[]Field, seen map[string]boo
 
 func emitType(t reflect.Type, path string, out *[]Field, seen map[string]bool) error {
 	nullable := false
-	if t.Kind() == reflect.Ptr {
+	if t.Kind() == reflect.Pointer {
 		nullable = true
 		t = t.Elem()
-		if t.Kind() == reflect.Ptr {
+		if t.Kind() == reflect.Pointer {
 			return fmt.Errorf("pointer to pointer is not supported")
 		}
 	}
@@ -242,7 +242,7 @@ func emitType(t reflect.Type, path string, out *[]Field, seen map[string]bool) e
 			return fmt.Errorf("pointer to slice is not supported")
 		}
 		elem := t.Elem()
-		if elem.Kind() == reflect.Ptr {
+		if elem.Kind() == reflect.Pointer {
 			return fmt.Errorf("slice of pointers is not supported")
 		}
 		if elem.Kind() == reflect.Struct {
