@@ -35,5 +35,7 @@ jobs:
         run: go test -count=1 -race ./...
       - name: Zero dependencies
         run: make deps-check
+      - name: Docs schema gate
+        run: make docs-check
       - name: Cross-compile
         run: make build-check
