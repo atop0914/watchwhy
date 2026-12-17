@@ -8,7 +8,7 @@ PKG := ./cmd/$(BIN)
 # report on somebody's laptop.
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64
 
-.PHONY: all fmt fmt-check vet test race lint deps-check build build-check check clean
+.PHONY: all fmt fmt-check vet test race lint deps-check build build-check docs-check check clean
 
 all: fmt-check vet test
 
@@ -59,7 +59,14 @@ build-check:
 		echo "ok"; \
 	done
 
-check: fmt-check vet deps-check build-check test
+# docs-check is fail closed on the test itself: a renamed or missing test makes
+# `go test -run` exit 0 with "no tests to run", so the PASS line is required.
+docs-check:
+	@out=$$($(GO) test -count=1 -run '^TestRepositoryDocumentMatchesReport$$' -v ./internal/jsonschema 2>&1); \
+	echo "$$out"; \
+	echo "$$out" | grep -q -- '--- PASS: TestRepositoryDocumentMatchesReport'
+
+check: fmt-check vet deps-check build-check docs-check test
 
 clean:
 	rm -rf bin
