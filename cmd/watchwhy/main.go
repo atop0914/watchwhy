@@ -4,6 +4,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/atop0914/watchwhy/internal/jsonreport"
 	"github.com/atop0914/watchwhy/internal/limits"
 	"github.com/atop0914/watchwhy/internal/probe"
 	"github.com/atop0914/watchwhy/internal/procscan"
@@ -54,6 +56,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	pathsRoot := fs.String("paths-root", "", "with -paths: search these comma-separated roots instead of every mount of the inode's device")
 	byPath := fs.Bool("by-path", false, "with -paths: group every watch by watched inode (watches, instances, processes, holders)")
 	probeWanted := fs.Bool("probe", false, "with -want: make one real inotify_add_watch on the path, remove it again, and report what the kernel said")
+	// -json changes the encoding, never the question, the measurements or the
+	// exit code: null says "not measured", 0 and [] say "measured, and empty".
+	asJSON := fs.Bool("json", false, "print the report as one JSON object on stdout instead of the text table (same exit code)")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -134,7 +139,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// the ledger, and a table that could not be read still prints no report at
 	// all (the error return above).
 	e := readEnvironment(*procRoot, *sysDir)
-	v := view{minWatches: *minWatches}
+	// The holder rows are computed once and handed to both renderers: the text
+	// table and the JSON document must not disagree about what -min-watches
+	// showed.
+	allHolders := scan.Holders()
+	shownHolders, hiddenHolders := filterHolders(allHolders, *minWatches)
+	v := view{
+		minWatches: *minWatches,
+		holders:    allHolders,
+		shown:      shownHolders,
+		hidden:     hiddenHolders,
+	}
 	var verdict *want.Verdict
 	if asked {
 		got := want.Judge(target, scan, lim)
@@ -164,7 +179,28 @@ func run(args []string, stdout, stderr io.Writer) int {
 			v.byPath = &rep
 		}
 	}
-	if err := render(stdout, lim, e, scan, v); err != nil {
+	if *asJSON {
+		in := jsonreport.Input{
+			Limits:  lim,
+			Mount:   e.Mount,
+			Write:   e.Write,
+			User:    e.User,
+			Scope:   budgetScope(e.User),
+			Scan:    scan,
+			Holders: v.holders,
+			Shown:   v.shown,
+			Hidden:  v.hidden,
+			Want:    verdict,
+			ByPath:  v.byPath,
+		}
+		if v.paths != nil {
+			in.Paths = &jsonreport.PathInput{Answers: v.paths.answers, Walk: v.paths.walk, Empty: v.paths.empty}
+		}
+		if err := writeJSON(stdout, jsonreport.Build(in)); err != nil {
+			say(stderr, "watchwhy: %v\n", err)
+			return exitIncomplete
+		}
+	} else if err := render(stdout, lim, e, scan, v); err != nil {
 		say(stderr, "watchwhy: %v\n", err)
 		return exitIncomplete
 	}
@@ -228,9 +264,40 @@ func (p *printer) printf(format string, args ...any) {
 // which rows are interesting.
 type view struct {
 	minWatches int
+	holders    []procscan.Process // every process holding an instance
+	shown      []procscan.Process // the -min-watches view of holders
+	hidden     int
 	want       *want.Verdict
 	paths      *pathsView
 	byPath     *repeat.Report
+}
+
+// filterHolders splits the measured holder list into the rows a reader asked
+// to see and the count the filter hid. Totals are always computed from the
+// full list, so the two numbers are the only disclosure a filtered table needs.
+func filterHolders(holders []procscan.Process, minWatches int) (shown []procscan.Process, hidden int) {
+	if minWatches <= 0 {
+		return holders, 0
+	}
+	shown = make([]procscan.Process, 0, len(holders))
+	for _, proc := range holders {
+		if proc.WatchCount() >= minWatches {
+			shown = append(shown, proc)
+		}
+	}
+	return shown, len(holders) - len(shown)
+}
+
+// writeJSON encodes one document and surfaces any write error. An Encoder
+// error is a failed write (or an unencodable value), and pretending the report
+// was printed would let a truncated document exit 0.
+func writeJSON(w io.Writer, rep jsonreport.Report) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(rep); err != nil {
+		return fmt.Errorf("write JSON report: %w", err)
+	}
+	return nil
 }
 
 func render(w io.Writer, lim limits.Limits, e environment, scan procscan.Result, v view) error {
@@ -250,24 +317,16 @@ func render(w io.Writer, lim limits.Limits, e environment, scan procscan.Result,
 	headroom(p, lim.Watch, scan.WatchCount(), "watch", scope)
 	// Everything below counts from the unfiltered holder list: the filter is a
 	// view of the detail, and the detail is where a reader looks for the culprit.
-	holders := scan.Holders()
+	holders := v.holders
 	if len(holders) > 0 {
-		shown := holders
-		if v.minWatches > 0 {
-			shown = make([]procscan.Process, 0, len(holders))
-			for _, proc := range holders {
-				if proc.WatchCount() >= v.minWatches {
-					shown = append(shown, proc)
-				}
-			}
-		}
+		shown := v.shown
 		if len(shown) > 0 {
 			p.printf("\n  pid\twatches\tinstances\tcommand\n")
 			for _, proc := range shown {
 				p.printf("  %d\t%d\t%d\t%s\n", proc.PID, proc.WatchCount(), len(proc.Instances), proc.Comm)
 			}
 		}
-		if hidden := len(holders) - len(shown); hidden > 0 {
+		if hidden := v.hidden; hidden > 0 {
 			p.printf("\n%d holder(s) with fewer than %d watch(es) are not listed; the totals above include them\n", hidden, v.minWatches)
 		}
 		identityNotes(p, holders)
