@@ -177,9 +177,44 @@ above — and a group with no name prints its reason (`not-found`, `budget-reach
 `look-denied`) rather than an empty line. A complete scan with no watches is
 printed as `zero watches`; an incomplete scan says the groups are a lower bound.
 
+## Several UIDs at once
+
+`-uids 1000,0,1000` asks the same question about several accounts in one run.
+The list is comma-separated decimal UIDs; it is deduplicated and answered in
+ascending order, so the same set typed another way is the same report byte for
+byte. A list that collapses to one UID is exactly the single-UID report — same
+bytes, same exit code, no heading. Every UID is measured before anything is
+written: a table that cannot be read for the second UID leaves stdout empty and
+exits 3 rather than printing half a batch.
+
+```
+$ watchwhy -uids 1000,0
+===== uid 0 =====
+…report for uid 0, byte-for-byte what -uid 0 prints…
+
+===== uid 1000 =====
+…report for uid 1000…
+```
+
+With `-json` a batch prints **NDJSON**: one complete JSON document per line in
+the same field shape as a single `-json` run, each line carrying its own
+`schema_version`, `uid` and every top-level key. There is no enclosing array,
+so a consumer can parse any line on its own. The write is checked per line: a
+stream that fails after line 1 exits 3, not 0.
+
+Every other option answers per UID — `-want`, `-paths`, `-by-path` and
+`-min-watches` are computed against that UID's own ledger, and a gap in one
+UID's scan never appears in another's section. The exit code is the most severe
+per-UID code: `3` (incomplete) outranks `1` (blocked), which outranks `0`
+(whole), so one UID's good news cannot hide another's bad news. `-probe` is
+refused when `-uids` names more than one UID (exit 2, empty stdout): one trial
+runs under this process's credentials and can only answer for one account.
+`-uid` and `-uids` cannot be combined.
+
 ## Machine-readable output
 
-`-json` prints the same report as one JSON object on stdout and changes nothing
+`-json` prints the same report as one JSON object on stdout (with `-uids`
+naming several UIDs: one complete object per line, NDJSON) and changes nothing
 else — not the scan, not the measurements, and not the exit code (a blocked
 `-want` still exits 1, a partial report still exits 3, and a usage error still
 exits 2 with empty stdout). The rule it keeps as strictly as the text table:
@@ -239,9 +274,10 @@ Two flags narrow the detail without changing the account:
 | `-paths-all` | list every name found instead of the first one per inode (hard links). Requires `-paths`. |
 | `-paths-budget N`, `-paths-root DIR[,DIR]` | bound the name search by directory entries, or search these roots instead of every mount of the inode's device. Require `-paths`. |
 | `-by-path` | with `-paths`: group every watch by watched inode — `watches` (rows), `instances` (distinct `(pid, fd)`), `processes` (distinct pids), the name with its evidence, and each holder's `pid fd wd command`. Groups are built from the whole scan (not from the `-min-watches` view), keep the same exit codes as `-paths`, and say `zero watches` on a complete scan with none. Requires `-paths`. |
-| `-probe` | with `-want`: make one real `inotify_add_watch` on the path and remove it again, reporting `granted`, `refused` (with the errno) or no evidence. Runs only as your own UID, never changes the ledger, and a grant can only make the answer more conservative. |
+| `-probe` | with `-want`: make one real `inotify_add_watch` on the path and remove it again, reporting `granted`, `refused` (with the errno) or no evidence. Runs only as your own UID, never changes the ledger, and a grant can only make the answer more conservative. Refused (exit 2) when `-uids` names more than one UID. |
+| `-uids LIST` | answer for several UIDs in one run: comma-separated decimal UIDs, deduplicated, ascending; text prints one titled section per UID and `-json` prints NDJSON (one complete document per line). Per-UID options answer for each UID; the exit code is the most severe per-UID code (3 > 1 > 0). |
 | `-min-watches N` | list only processes holding at least N watches; totals, headroom and the "other process(es)" count still cover everyone, and the hidden rows are counted in a line of their own |
-| `-json` | print the same measurements as one JSON object on stdout; exit codes are unchanged; `null` = not measured, `0` and `[]` = measured empty. Field table: [`docs/json-schema.md`](docs/json-schema.md) |
+| `-json` | print the same measurements as JSON on stdout: one object for one UID, one object per line (NDJSON) for several; exit codes are unchanged; `null` = not measured, `0` and `[]` = measured empty. Field table: [`docs/json-schema.md`](docs/json-schema.md) |
 | `-budget-procs N`, `-budget-fds N` | bound the walk (defaults in `-h`); a budget that stops the scan makes every total a **lower bound** and the exit code 3 |
 
 
@@ -256,7 +292,8 @@ Two flags narrow the detail without changing the account:
 
 `3` is not a warning about the machine; it is a statement about this report. A
 total with gaps is a lower bound, and a lower bound reads as headroom if you print
-it without saying so.
+it without saying so. With `-uids`, each UID earns its own code by the same
+rules, and the command exits with the most severe of them (`3` > `1` > `0`).
 
 `1` is deliberately not `2`. If "does not fit" shared a code with "mistyped
 flag", a script could not tell "pick another path" from "fix the command".

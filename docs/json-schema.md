@@ -71,6 +71,34 @@ Consequences a consumer can rely on:
   represented here by `ledger.complete=false` / `gaps` / `truncations` next to
   `want.state`.
 
+## Several UIDs: NDJSON
+
+With `-uids` naming more than one UID, `-json` prints **NDJSON**: one complete
+JSON document per line, no enclosing array, no blank lines, each line ending in
+`\n`. Each line is the same document the single-UID form would print for that
+UID — the same nine top-level keys (`schema_version`, `uid`, `limits`,
+`environment`, `headroom`, `ledger`, `want`, `paths`, `by_path`), with no
+indentation — so a consumer can decode any line alone and never needs state from
+an earlier line. Lines appear in ascending `uid` order regardless of the order
+the list was typed, duplicates are collapsed, and the fields inside each
+document keep every rule above.
+
+- `limits` and `environment` are read once for the run and repeated identically
+  on every line, so two lines of one batch cannot describe two different
+  moments. Each `ledger` is that UID's own measurement: a gap or truncation in
+  one line never appears in another.
+- `-want`, `-paths` and `-by-path` answer per UID: a requested section is an
+  object on every line (null on none), an unrequested one is `null` on every
+  line.
+- Each line's exit code is computed by the same per-UID rule; the command exits
+  with the most severe one (`3` incomplete > `1` blocked > `0` whole). A usage
+  error still exits `2` before any line is printed.
+- A write failure on any line exits `3` and names the failing UID on stderr.
+  Lines already written stay written — a consumer reading a stream must rely on
+  the exit code, not on the line count, to know the batch is complete.
+- With a single UID (via `-uids` with one entry, or repeated to one), the output
+  is byte-identical to `-uid`: one indented document, not one NDJSON line.
+
 ## Field table
 
 The table between the markers is machine-checked by `internal/jsonschema`

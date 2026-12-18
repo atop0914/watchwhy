@@ -738,6 +738,72 @@ exit 0 with "no tests to run". The reflection also rejects missing json tags,
 `omitempty`, `json:"-"`, duplicate paths and unsupported kinds (maps, pointer
 to slice), so a field cannot silently become optional.
 
+### 2.14 A batch is N single-UID measurements printed one after another
+
+The built binary was run inside the `golang:1.25` container against the real
+`/proc`, with a real holder process (`real uid 0`, two inotify instances, three
+watches) and a second real account (`65534`, holding nothing):
+
+- `watchwhy -json -uids 65534,0` exited 0 and printed 2 lines (1620 bytes).
+  Each line was checked by a container-side Go validator of our own
+  (`.cache/evidence/ndjsoncheck.go`, not in the repository): every line parses
+  as one JSON object with data after it rejected, carries exactly the nine
+  top-level keys, `schema_version` 1, no blank lines, a final newline, and the
+  `uid` values ascend `0, 65534` even though the list was typed in reverse.
+  Line 1 (uid 0) reported `watches_in_use 3`, `instances_in_use 2`, one holder
+  and the limits `1048576 / 8192 / 16384`; line 2 (uid 65534) reported zeroes
+  and no holder; `limits` were byte-identical across the two lines.
+- `watchwhy -uids 65534,0` printed two sections headed `===== uid 0 =====` and
+  `===== uid 65534 =====`, with the holder table and `pid` row only in uid 0's
+  section and `no process of uid 65534 holds an inotify instance (0 processes
+  read)` in the other.
+- `watchwhy -want /etc/hostname -uids 0,65534` exited 1: uid 0's verdict was
+  `blocked — 1 watch(es) of uid 0 already point at this inode` (the holder's
+  watch), uid 65534's was `fits`, and the batch took the worst of 1 and 0.
+- `watchwhy -probe -want /etc/hostname -uids 0,65534` exited 2 with 0 bytes on
+  stdout and `-probe makes one real inotify_add_watch under this process's own
+  credentials (real uid 0), so it can only answer for one uid; ask about one
+  uid at a time` on stderr.
+- Writing to `/dev/full` made both encodings exit 3: JSON printed
+  `write JSON report for uid 0: write /dev/stdout: no space left on device`,
+  text printed `write report for uid 0: write /dev/stdout: no space left on
+  device`.
+
+Fixture states the real machine cannot produce are pinned by tests on the
+`-proc`/`-sys` fixtures: a malformed `fdinfo` on pid 201 (owned by uid 7777)
+makes only 7777's ledger incomplete, while 4242's row stays whole and
+`blocked`; `-min-watches 2` hides 4242's single-watch holder and keeps 7777's
+three-watch holder, with each row's totals unchanged; `-paths -by-path` gives
+4242 one answer/group, 7777 three, 8888 zero with `paths.walk: null`; the
+same fixture with `-uids 4242,7777` has two NDJSON lines whose `want.hits`
+are one (pid 100) and an empty array rather than the other row's hit.
+
+### 3.14 Several UIDs: one measurement per UID, one worst exit code
+
+`-uids` is a loop around the same `measureUID` the single-UID path uses, not a
+second counting code path. The rules:
+
+| concern | rule |
+|---|---|
+| parsing | comma-separated decimal UIDs only; an empty entry, sign, hex prefix, underscore, non-ASCII digit or value above `2^32-1` is a usage error — never skipped, because dropping one item would answer about a different list. Empty/whitespace list is a usage error. `-uid` and `-uids` together are a usage error; so is `-probe` with two or more UIDs. |
+| order | deduplicated and sorted ascending before measuring; the same set typed in any order or with repetitions is the same report byte for byte |
+| one UID | `-uids 4242` and `-uid 4242` are byte-identical: same text, same indented JSON, no heading |
+| measuring | each UID runs the full scan, holder view, `-want` verdict, `-probe` (when allowed), path search and `-by-path` on its own `procscan.Result`; the limit read and the environment read happen once for the run, and the environment only after every scan succeeded |
+| failure before output | every UID is measured before anything is written: a scan that fails for any UID prints the diagnostic on stderr and returns 3 with stdout empty — half a batch would read as the whole answer to a pipeline |
+| text layout | a section per UID headed `===== uid N =====`, separated by one blank line; the body is exactly what the single-UID run prints for that view |
+| JSON layout | NDJSON: one complete document per line via `json.Encoder`, no enclosing array, no indentation; each line carries `schema_version`, `uid` and all nine top-level keys, so it is self-contained |
+| per-UID views | `-min-watches`, `-paths`, `-by-path`, `-want` are computed per row from that row's scan and view; nothing is shared except limits and environment |
+| exit code | each row gets the single-UID rule (`rowExit`: `-want` owns it; otherwise incomplete limit/scan/path search → 3; whole → 0); the batch returns the most severe (`combineExit`: 3 > 1 > 0). Usage error 2 is decided before measuring. |
+| write failure | a failed encode/write on any line or section returns 3 and names the UID on stderr; already-written bytes stay written and the exit code is the only completeness signal |
+| `-probe` | a single trial runs under this process's own credentials, so a list cannot be answered by it: two or more UIDs with `-probe` is a usage error (2, empty stdout) with a sentence saying it can only answer for one uid |
+
+Why the worst code and not the first: a batch is a question about several
+accounts, and a consumer that sees only the exit code must not be told "whole"
+because the last UID happened to be healthy. `3` outranking `1` keeps "part of
+the answer is missing" distinct from "the answer is a definite no": a blocked
+row and an incomplete row in one batch exit 3, while the blocked row still
+prints its blocked verdict.
+
 ## 4. What this tool refuses to do
 
 - **Raise limits.** No sysctl advice, no writes to `/proc/sys`. The tool explains;
@@ -868,3 +934,30 @@ to slice), so a field cannot silently become optional.
   complete empty scan says `zero watches`; a budget-truncated scan says lower
   bound and exits 3; a budget-truncated name search prints `budget-reached`, not
   `not-found`; `-by-path` alone exits 2 with empty stdout.
+- `-uids` batch behaviour is verified on fixtures and on the real `/proc`
+  (§2.14): `parseUIDList` accepts whitespace/leading-zero forms and rejects
+  empty entries, signs, `+5`, `0x10`, `1_000`, fullwidth digits and `2^32`;
+  `-uids` with one UID is byte-identical to `-uid` in text and in the indented
+  JSON shape (and `-uids 4242,4242` collapses to it); three UIDs print three
+  titled sections in ascending order with each body carrying only its own
+  numbers and holder rows. Reverse assertions: a malformed list or `-uid` plus
+  `-uids` or `-probe` with two UIDs exits 2 with empty stdout; a gap in 7777's
+  scan leaves 4242's ledger complete and exits 0 on its own; `-min-watches`
+  filters each row's holders without changing its totals; a blocked row plus
+  a fitting row exits 1, and a blocked row plus a gapped row exits 3; the
+  batch exit is the worst row code, not the first or the last (`combineExit`
+  is also unit-tested directly on combinations the fixture cannot produce);
+  NDJSON with `-json` has one complete nine-key document per line, ascends by
+  uid, repeats identical `limits`/`environment`, and is deterministic under
+  reordering and repetition of the input list. Write failures are exercised
+  with a writer that accepts exactly the first line and then fails: exit is 3
+  and stderr names uid 7777; a scan that cannot list the table leaves stdout
+  empty in both encodings.
+- The Day 9 mutation run (`day9_mutants.sh`, 11 mutants) killed all eleven with
+  `--- FAIL` in the targeted test: multi-UID `-probe` guard removed; UID list
+  sorting disabled; deduplication disabled; empty list entry skipped instead of
+  rejected; `combineExit` returning the last code; NDJSON encode error
+  swallowed; the batch loop measuring only the first UID; the `-min-watches`
+  filtered holder list assigned to the view that feeds totals; batch threshold
+  changed so two UIDs print one report; `rowExit` ignoring an incomplete path
+  search; the batch return using the last row's code instead of the worst.
