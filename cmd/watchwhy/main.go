@@ -1,6 +1,6 @@
-// Command watchwhy explains the inotify budget of one UID: which of the three
-// kernel limits it is drawing from, how much of each is already spent, and which
-// processes spent it.
+// Command watchwhy explains the inotify budget of one UID (or several, with
+// -uids): which of the three kernel limits it is drawing from, how much of
+// each is already spent, and which processes spent it.
 package main
 
 import (
@@ -40,10 +40,28 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+// options is the parsed command line. A batch hands the same options to
+// measureUID once per UID; it is not a second code path for counting watches.
+type options struct {
+	procRoot    string
+	sysDir      string
+	minWatches  int
+	budgetProcs int
+	budgetFDs   int
+	showPaths   bool
+	pathsAll    bool
+	pathsBudget int
+	pathsRoot   string
+	byPath      bool
+	probeWanted bool
+	asJSON      bool
+}
+
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("watchwhy", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	uid := fs.Int("uid", os.Getuid(), "the UID whose inotify budget to explain (default: yours)")
+	uids := fs.String("uids", "", "comma-separated UIDs to answer for in one run (deduplicated, answered in ascending order; with -json, more than one UID prints one JSON document per line)")
 	procRoot := fs.String("proc", procscan.DefaultRoot, "the process table to read")
 	sysDir := fs.String("sys", limits.DefaultDir, "where the kernel exposes the inotify limits")
 	minWatches := fs.Int("min-watches", 0, "list only processes holding at least this many watches (totals keep everyone)")
@@ -58,18 +76,45 @@ func run(args []string, stdout, stderr io.Writer) int {
 	probeWanted := fs.Bool("probe", false, "with -want: make one real inotify_add_watch on the path, remove it again, and report what the kernel said")
 	// -json changes the encoding, never the question, the measurements or the
 	// exit code: null says "not measured", 0 and [] say "measured, and empty".
-	asJSON := fs.Bool("json", false, "print the report as one JSON object on stdout instead of the text table (same exit code)")
+	asJSON := fs.Bool("json", false, "print the report as JSON on stdout instead of the text table (one object for one UID, NDJSON lines for several; same exit code)")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
+	// Which of -uid / -uids was typed matters apart from its value: an explicit
+	// empty -uids is a malformed list, not "fall back to -uid".
+	var uidSet, uidsSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "uid":
+			uidSet = true
+		case "uids":
+			uidsSet = true
+		}
+	})
 	if fs.NArg() > 0 {
 		say(stderr, "watchwhy: unexpected argument %q\n", fs.Arg(0))
 		return exitUsage
 	}
-	if *uid < 0 {
-		say(stderr, "watchwhy: -uid must not be negative\n")
+	if uidSet && uidsSet {
+		say(stderr, "watchwhy: -uid and -uids cannot be combined: -uid asks about one UID, -uids asks about a list\n")
 		return exitUsage
 	}
+	var targets []int
+	if uidsSet {
+		parsed, err := parseUIDList(*uids)
+		if err != nil {
+			say(stderr, "watchwhy: -uids %v\n", err)
+			return exitUsage
+		}
+		targets = parsed
+	} else {
+		if *uid < 0 {
+			say(stderr, "watchwhy: -uid must not be negative\n")
+			return exitUsage
+		}
+		targets = []int{*uid}
+	}
+	batch := len(targets) > 1
 	if *minWatches < 0 {
 		say(stderr, "watchwhy: -min-watches must not be negative\n")
 		return exitUsage
@@ -100,12 +145,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 		say(stderr, "watchwhy: -probe needs -want: the trial is about one path, and -want names it\n")
 		return exitUsage
 	}
-	// The trial runs as this process. Asking about another UID and probing
-	// anyway would answer for the wrong account — the failure this whole tool
-	// is built around — so the combination is a malformed command, not a
-	// caveat to print.
-	if *probeWanted && *uid != os.Getuid() {
-		say(stderr, "%s", probeAsUID(*uid))
+	// The trial runs as this process, under its own credentials. A list of
+	// UIDs cannot be answered by one trial, so the combination is a malformed
+	// command before any table is read.
+	if *probeWanted && batch {
+		say(stderr, "%s", probeBatch(os.Getuid()))
+		return exitUsage
+	}
+	// Asking about another UID and probing anyway would answer for the wrong
+	// account — the failure this whole tool is built around — so the
+	// combination is a malformed command, not a caveat to print.
+	if *probeWanted && targets[0] != os.Getuid() {
+		say(stderr, "%s", probeAsUID(targets[0]))
 		return exitUsage
 	}
 
@@ -124,28 +175,100 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	lim := limits.Read(*sysDir)
-	scan, err := procscan.Scan(*procRoot, *uid, procscan.Options{
-		MaxProcesses:  *budgetProcs,
-		MaxFDsPerProc: *budgetFDs,
+	o := options{
+		procRoot:    *procRoot,
+		sysDir:      *sysDir,
+		minWatches:  *minWatches,
+		budgetProcs: *budgetProcs,
+		budgetFDs:   *budgetFDs,
+		showPaths:   *showPaths,
+		pathsAll:    *pathsAll,
+		pathsBudget: *pathsBudget,
+		pathsRoot:   *pathsRoot,
+		byPath:      *byPath,
+		probeWanted: *probeWanted,
+		asJSON:      *asJSON,
+	}
+	lim := limits.Read(o.sysDir)
+	// Every UID is measured before anything is written: a table read that fails
+	// for the second UID must not leave half a batch on stdout, where a
+	// pipeline would take it for the whole answer.
+	rows := make([]rowResult, 0, len(targets))
+	for _, targetUID := range targets {
+		r, err := measureUID(targetUID, o, target, asked, lim)
+		if err != nil {
+			// The scan itself failed. Say which part, and print no report: a
+			// table built from a table we could not read is a guess with a
+			// straight face.
+			say(stderr, "watchwhy: %v\n", err)
+			return exitIncomplete
+		}
+		rows = append(rows, r)
+	}
+	// The surroundings are read after the scans: the env section is context for
+	// the ledger, and a table that could not be read still prints no report at
+	// all (the error return above). The limits and environment are facts about
+	// this machine, read once and repeated in every UID's report, so two rows
+	// of one batch cannot describe two different moments.
+	e := readEnvironment(o.procRoot, o.sysDir)
+
+	if !batch {
+		r := rows[0]
+		if o.asJSON {
+			if err := writeJSON(stdout, jsonreport.Build(reportInput(lim, e, r))); err != nil {
+				say(stderr, "watchwhy: %v\n", err)
+				return exitIncomplete
+			}
+		} else if err := render(stdout, lim, e, r.scan, r.view); err != nil {
+			say(stderr, "watchwhy: %v\n", err)
+			return exitIncomplete
+		}
+		return r.exit
+	}
+
+	if o.asJSON {
+		reps := make([]jsonreport.Report, 0, len(rows))
+		for _, r := range rows {
+			reps = append(reps, jsonreport.Build(reportInput(lim, e, r)))
+		}
+		if err := writeJSONLines(stdout, reps); err != nil {
+			say(stderr, "watchwhy: %v\n", err)
+			return exitIncomplete
+		}
+	} else {
+		for i, r := range rows {
+			if err := writeSection(stdout, lim, e, r, i > 0); err != nil {
+				say(stderr, "watchwhy: %v\n", err)
+				return exitIncomplete
+			}
+		}
+	}
+	codes := make([]int, 0, len(rows))
+	for _, r := range rows {
+		codes = append(codes, r.exit)
+	}
+	return combineExit(codes)
+}
+
+// measureUID runs the whole measurement for one UID: the scan, the holder view,
+// the verdict and the path search, all from one snapshot. The text table and
+// the JSON document are built from this result, so the two encodings cannot
+// disagree about a number, and a batch row cannot borrow from its neighbour.
+func measureUID(uid int, o options, target procscan.Target, asked bool, lim limits.Limits) (rowResult, error) {
+	scan, err := procscan.Scan(o.procRoot, uid, procscan.Options{
+		MaxProcesses:  o.budgetProcs,
+		MaxFDsPerProc: o.budgetFDs,
 	})
 	if err != nil {
-		// The scan itself failed. Say which part, and print no ledger: a table
-		// built from a table we could not read is a guess with a straight face.
-		say(stderr, "watchwhy: %v\n", err)
-		return exitIncomplete
+		return rowResult{}, err
 	}
-	// The surroundings are read after the scan: the env section is context for
-	// the ledger, and a table that could not be read still prints no report at
-	// all (the error return above).
-	e := readEnvironment(*procRoot, *sysDir)
 	// The holder rows are computed once and handed to both renderers: the text
 	// table and the JSON document must not disagree about what -min-watches
 	// showed.
 	allHolders := scan.Holders()
-	shownHolders, hiddenHolders := filterHolders(allHolders, *minWatches)
+	shownHolders, hiddenHolders := filterHolders(allHolders, o.minWatches)
 	v := view{
-		minWatches: *minWatches,
+		minWatches: o.minWatches,
 		holders:    allHolders,
 		shown:      shownHolders,
 		hidden:     hiddenHolders,
@@ -157,7 +280,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		// so its own descriptor is not part of the ledger it is compared
 		// against, and after the judgment so a refusal cannot be mistaken for
 		// the input of one.
-		if *probeWanted {
+		if o.probeWanted {
 			got = want.ApplyProbe(got, probe.Once(target.Path))
 		}
 		verdict = &got
@@ -165,55 +288,59 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	// The search runs after the scan, and only when asked: it reads a
 	// filesystem, which is a different order of cost from reading /proc.
-	if *showPaths {
-		pv, perr := resolvePaths(procscan.KeysOf(scan), *pathsRoot, *pathsAll, *pathsBudget)
+	if o.showPaths {
+		pv, perr := resolvePaths(procscan.KeysOf(scan), o.pathsRoot, o.pathsAll, o.pathsBudget)
 		if perr != nil {
-			say(stderr, "watchwhy: %v\n", perr)
-			return exitIncomplete
+			return rowResult{}, perr
 		}
 		v.paths = pv
-		if *byPath {
+		if o.byPath {
 			// Built from the whole scan, after the search: the groups are the
 			// answer, not a view of the ledger table.
 			rep := repeat.Build(scan, pv.answers)
 			v.byPath = &rep
 		}
 	}
-	if *asJSON {
-		in := jsonreport.Input{
-			Limits:  lim,
-			Mount:   e.Mount,
-			Write:   e.Write,
-			User:    e.User,
-			Scope:   budgetScope(e.User),
-			Scan:    scan,
-			Holders: v.holders,
-			Shown:   v.shown,
-			Hidden:  v.hidden,
-			Want:    verdict,
-			ByPath:  v.byPath,
-		}
-		if v.paths != nil {
-			in.Paths = &jsonreport.PathInput{Answers: v.paths.answers, Walk: v.paths.walk, Empty: v.paths.empty}
-		}
-		if err := writeJSON(stdout, jsonreport.Build(in)); err != nil {
-			say(stderr, "watchwhy: %v\n", err)
-			return exitIncomplete
-		}
-	} else if err := render(stdout, lim, e, scan, v); err != nil {
-		say(stderr, "watchwhy: %v\n", err)
-		return exitIncomplete
+	return rowResult{uid: uid, scan: scan, view: v, exit: rowExit(lim, scan, verdict, v.paths)}, nil
+}
+
+// reportInput hands one measured row to jsonreport. Single-UID and batch runs
+// both go through it, so a batch line is the same document as a single run.
+func reportInput(lim limits.Limits, e environment, r rowResult) jsonreport.Input {
+	in := jsonreport.Input{
+		Limits:  lim,
+		Mount:   e.Mount,
+		Write:   e.Write,
+		User:    e.User,
+		Scope:   budgetScope(e.User),
+		Scan:    r.scan,
+		Holders: r.view.holders,
+		Shown:   r.view.shown,
+		Hidden:  r.view.hidden,
+		Want:    r.view.want,
+		ByPath:  r.view.byPath,
 	}
-	if verdict != nil {
-		return wantExit(*verdict)
+	if r.view.paths != nil {
+		in.Paths = &jsonreport.PathInput{Answers: r.view.paths.answers, Walk: r.view.paths.walk, Empty: r.view.paths.empty}
 	}
-	if !lim.AllKnown() || !scan.Complete() {
-		return exitIncomplete
+	return in
+}
+
+// writeSection prints one UID's report under its own heading. The heading is a
+// line of its own so a reader (or grep) can split a batch into sections; the
+// report below it is byte-for-byte what a single-UID run prints.
+func writeSection(w io.Writer, lim limits.Limits, e environment, r rowResult, separate bool) error {
+	head := fmt.Sprintf("===== uid %d =====\n", r.uid)
+	if separate {
+		head = "\n" + head
 	}
-	if v.paths != nil && v.paths.incomplete() {
-		return exitIncomplete
+	if _, err := io.WriteString(w, head); err != nil {
+		return fmt.Errorf("write report for uid %d: %w", r.uid, err)
 	}
-	return exitOK
+	if err := render(w, lim, e, r.scan, r.view); err != nil {
+		return fmt.Errorf("write report for uid %d: %w", r.uid, err)
+	}
+	return nil
 }
 
 // pathProblem turns a failed resolution into the sentence it deserves. Three

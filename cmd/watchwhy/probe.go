@@ -85,3 +85,11 @@ func probeAsUID(uid int) string {
 	return fmt.Sprintf("watchwhy: -probe makes one real inotify_add_watch under this process's own credentials (real uid %d), so it cannot answer for uid %d; drop -probe or ask about uid %d\n",
 		os.Getuid(), uid, os.Getuid())
 }
+
+// probeBatch is the sentence for asking -probe about more than one UID. One
+// trial runs under this process's credentials and is a measurement for this
+// UID alone, so a list cannot be answered by it and is refused before any
+// table is read.
+func probeBatch(self int) string {
+	return fmt.Sprintf("watchwhy: -probe makes one real inotify_add_watch under this process's own credentials (real uid %d), so it can only answer for one uid; ask about one uid at a time\n", self)
+}
