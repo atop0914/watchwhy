@@ -8,7 +8,7 @@ PKG := ./cmd/$(BIN)
 # report on somebody's laptop.
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64
 
-.PHONY: all fmt fmt-check vet test race lint deps-check build build-check docs-check check clean
+.PHONY: all fmt fmt-check vet test race lint deps-check build build-check docs-check fuzz check clean
 
 all: fmt-check vet test
 
@@ -65,6 +65,26 @@ docs-check:
 	@out=$$($(GO) test -count=1 -run '^TestRepositoryDocumentMatchesReport$$' -v ./internal/jsonschema 2>&1); \
 	echo "$$out"; \
 	echo "$$out" | grep -q -- '--- PASS: TestRepositoryDocumentMatchesReport'
+
+# Bounded fuzzing of every Fuzz* target. `go test -fuzz` takes one target and
+# one package per invocation, so both are discovered from the test files. The
+# committed seed corpus under testdata/fuzz is what plain `make test` runs;
+# this target adds FUZZTIME of generated input on top of it. Kept out of CI:
+# like benchmarks, a long fuzz run is a development check, not a gate with a
+# stable duration.
+FUZZTIME ?= 20s
+fuzz:
+	@set -e; found=0; \
+	for file in $$(grep -rlE '^func Fuzz[A-Za-z0-9_]+' --include='*_test.go' \
+		--exclude-dir=.git --exclude-dir=.cache --exclude-dir=bin . | sort); do \
+		dir=$${file%/*}; \
+		for name in $$(sed -n 's/^func \(Fuzz[A-Za-z0-9_]*\).*/\1/p' "$$file"); do \
+			printf 'fuzz %-20s %-24s %s\n' "$$name" "$$dir" "$(FUZZTIME)"; \
+			$(GO) test -count=1 -run "^$$name$$" -fuzz "^$$name$$" -fuzztime=$(FUZZTIME) "$$dir"; \
+			found=1; \
+		done; \
+	done; \
+	if [ "$$found" = 0 ]; then echo "fuzz: no Fuzz targets found"; exit 1; fi
 
 check: fmt-check vet deps-check build-check docs-check test
 
