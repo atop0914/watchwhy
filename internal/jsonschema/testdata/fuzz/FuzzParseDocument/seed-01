@@ -1,0 +1,2 @@
+go test fuzz v1
+string("# schema\r\n\r\n<!-- schema-table:start -->\r\n| JSON path | Type | Nullable | Semantics |\r\n|---|---|---|---|\r\n| `a` | integer | no | value |\r\n<!-- schema-table:end -->\r\n")

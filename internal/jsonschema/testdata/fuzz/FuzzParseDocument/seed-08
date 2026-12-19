@@ -1,0 +1,2 @@
+go test fuzz v1
+string("# schema\n\n<!-- schema-table:start -->\n| Field | Type | Nullable | Semantics |\n|---|---|---|---|\n| `a` | integer | no | value |\n<!-- schema-table:end -->\n")

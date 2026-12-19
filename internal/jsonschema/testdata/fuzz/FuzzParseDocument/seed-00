@@ -1,0 +1,2 @@
+go test fuzz v1
+string("# schema\n\n<!-- schema-table:start -->\n| JSON path | Type | Nullable | Semantics |\n|---|---|---|---|\n| `schema_version` | integer | no | monotonic schema version |\n| `ledger.holders` | array<object> | no | one row per holder |\n| `ledger.holders[].pid` | integer | no | process id |\n| `limits.max_user_watches.known` | boolean | no | whether it was read |\n| `limits.note` | string | yes | null when known |\n<!-- schema-table:end -->\n")
