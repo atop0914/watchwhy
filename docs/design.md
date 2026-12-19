@@ -804,6 +804,91 @@ the answer is missing" distinct from "the answer is a definite no": a blocked
 row and an incomplete row in one batch exit 3, while the blocked row still
 prints its blocked verdict.
 
+### 2.15 Fuzzing and property tests: what they cover, and what they do not
+
+Day 10 added no user-visible feature. It turned invariants that hand-written
+fixtures only sampled into properties checked over generated input, and
+committed the seed corpora so a plain `go test ./...` runs every seed without
+`-fuzz`. Measured in `golang:1.25` on 2026-12-19:
+
+| fuzz target | seed corpus (`testdata/fuzz/`) | assertions |
+|---|---|---|
+| `FuzzParse` (`internal/fdinfo`) | 26 inputs | no panic; an error never returns a partial instance; a successful parse returns exactly one watch per `inotify ` line; `wd`/`sdev` fit their 32-bit fields; `SplitDev(sdev)` re-encodes to the same number |
+| `FuzzParseDocument` (`internal/jsonschema`) | 22 inputs | no panic; an error carries no rows; success returns at least one row; path grammar, known type, non-empty trimmed semantics, unique paths, deterministic parse |
+| `FuzzParseUIDList` (`cmd/watchwhy`) | 28 inputs | no panic; an error carries no list; success is non-empty, strictly ascending and inside `0..2^32-1`; formatting and reordering the accepted list are idempotent |
+
+Seeds include a real 6.x fdinfo capture, CRLF, NUL and invalid UTF-8 bytes,
+truncated lines, missing and duplicate fields, extra cells, missing/reversed or
+duplicated schema markers, header-only tables, signs, hex prefixes,
+underscores, embedded whitespace, non-ASCII digits and values above `2^32-1`.
+`make fuzz` discovers every `Fuzz*` target and runs it with
+`-fuzztime=$(FUZZTIME)` (default 20s); all three pass in the container. It is
+outside CI for the same reason benchmarks are: a bounded fuzz run is a
+development check, not a gate with a stable duration. CI still gets every
+committed seed through `go test`.
+
+Property tests cover the pure functions on generated input:
+
+- **`KernelDev`**: for every valid 12:20 `(major, minor)` — 12 edge pairs and
+  2000 random pairs — `SplitDev(KernelDev(newEncodeDev(major, minor)))`
+  returns the pair, and `KernelDev(newEncodeDev(major, minor)) == mkDev(...)`.
+  2000 random 64-bit stat words plus edges (`0`, `0xffffffff`, `1<<32`,
+  `1<<44`, `^uint64(0)`) assert the result stays at or below `2^32-1` and
+  depends only on the low 32 bits; the fdinfo hex for 258:193 parses back to
+  `KernelDev` (the runner case).
+- **`unescapeOctal`**: `unescapeOctal(escape(s)) == s` over 1500 random names
+  from an alphabet holding space, tab, newline, backslash, octal digits, NUL
+  and `0xff`; one pass never grows the string, a literal backslash is not
+  decoded twice, and fewer-than-three-digit or out-of-range sequences stay
+  literal.
+- **`repeat.Build`**: 300 generated scans with inode numbers colliding across
+  devices, one inode watched by several processes and by two instances of one
+  process, and the same fd number used by different processes. Every input row
+  appears in exactly one group with the same pid/fd/wd/mask; group count equals
+  distinct `(device, inode)`; `Watches == len(Holders)`; `Instances` equals
+  distinct `(pid, fd)`; `Processes` equals distinct pid; `1 <= Processes <=
+  Instances <= Watches`; holders sort by pid/fd/wd and groups by watchers desc,
+  processes desc, device asc, inode asc; `Report.Watches` equals both the input
+  row count and the sum of group counts.
+
+**What the property found.** `KernelDev` folded
+`((statDev >> 32) &^ 0xfff)` — the legacy gnu_dev high-major bits — into the
+major number and then shifted major left 20. An input such as
+`newEncodeDev(0x1000, 0x123)` produced `0x100000123`, above `2^32`, which an
+fdinfo `sdev` parsed as a 32-bit hexadecimal word can never equal. Linux's
+dev_t is 32 bits in the 12:20 layout and stat's low word carries it; the
+conversion now reads only that low word. No real `st_dev` on a Linux machine
+sets those high bits, so this was a contract violation found by asserting over
+arbitrary 64-bit input, not a fault observed on a machine — §2.7 still holds
+for every real device.
+
+**What these tests do not claim.** A bounded fuzz run is not proof of absence:
+it explores random input for a fixed time and does not establish that a future
+kernel keeps the fdinfo or mountinfo grammar, nor does it cover races between
+reading `/proc` files. The generators model formats from documented or
+measured rules (`new_encode_dev` layout, kernel octal escaping, 12:20 MKDEV);
+they do not prove the kernel follows them — the real `/proc` tests in §5 tie
+the models to the kernel. Fuzz assertions are invariants (no panic, no partial
+result, field width, round trip, idempotence), not verdict-level behaviour:
+the decision tests remain the fixtures and the real-process helpers.
+
+### 3.15 Rules the property tests enforce
+
+| subject | rule |
+|---|---|
+| `fdinfo.Parse` | A failed parse returns the zero `Instance` (no partial watch list): understating watches is the one direction that makes headroom look bigger. A line is a watch row only when the trimmed line starts with `inotify `; `inotify` alone, `inotify-ish`, `INOTIFY` and pos/flags lines are ignored without an error and without inventing a watch. |
+| field widths | `wd`, `sdev`, `mask` and `ignored_mask` are 32-bit hexadecimal. `sdev` decodes to 12 major + 20 minor bits and re-encodes to itself; an `sdev` above 32 bits is a parse error, never truncated into another device. |
+| `procscan.KernelDev` | The result always fits the 32-bit sdev field and depends only on the low 32 bits of the stat word. The round trip holds for every valid 12:20 pair; legacy high-major bits are dropped rather than folded past bit 32. |
+| `unescapeOctal` | One pass, the inverse of the kernel's escaping of `\`, space, tab and newline; never grows the string; malformed sequences (`\04`, `\400`, `\777`, `\8`) stay literal. |
+| `repeat.Build` | The multiset of rows is preserved exactly across grouping; groups are keyed by `(device, inode)`; the three counts are rows, distinct `(pid, fd)` and distinct pid, never derived from one another; both orderings are total and deterministic; `Answer` is nil when no answers were supplied. |
+| `jsonschema.ParseDocument` | Fail closed: an error carries no rows; success has at least one row; every row has a valid path, known type and non-empty trimmed semantics; duplicate paths are an error; parsing is deterministic. |
+| `parseUIDList` | Fail closed: an error carries no list; success is non-empty, strictly ascending and within `0..2^32-1`; formatting and reordering/repeating the accepted list yields the same list. |
+
+Why `1 <= Processes <= Instances <= Watches`: every watch row lives in an
+instance and every instance belongs to one process, so the three counts can
+never invert. Letting any of them be computed from another number turns a
+grouping bug silently into a plausible-looking count.
+
 ## 4. What this tool refuses to do
 
 - **Raise limits.** No sysctl advice, no writes to `/proc/sys`. The tool explains;
@@ -961,3 +1046,24 @@ prints its blocked verdict.
   filtered holder list assigned to the view that feeds totals; batch threshold
   changed so two UIDs print one report; `rowExit` ignoring an incomplete path
   search; the batch return using the last row's code instead of the worst.
+- Day 10 checked invariants over generated input (§2.15): three fuzz targets
+  with committed seed corpora (26 / 22 / 28 inputs) run under plain `go test`,
+  `make fuzz` with the default 20s per target passes for all three in the
+  container, and property tests exercise `KernelDev` (12 edges + 2000 random
+  pairs, 2000 random 64-bit words), `unescapeOctal` (1500 random names) and
+  `repeat.Build` (300 generated scans). Reverse assertions: a parse error never
+  carries a partial instance or rows; an empty schema table is never clean; an
+  over-32-bit `sdev` is rejected; high bits of the stat word do not change
+  `KernelDev` and its result never exceeds `2^32-1`; invalid octal escapes stay
+  literal; `Build` never drops, invents or moves a row and its counts never
+  invert. The property caught `KernelDev` returning values above 32 bits for
+  legacy high-major stat words (fixed the same day, §2.15) — a contract
+  violation not observable on this machine's real devices.
+- The Day 10 mutation run (`day10_mutants.sh`, 18 mutants) killed all eighteen
+  with `--- FAIL` in the targeted test: missing-field error dropped, duplicate
+  check disabled, partial instance returned with an error, prefix relaxed to
+  `inotify`, `sdev` parsed as 64-bit, major mask dropped, minor high bits
+  dropped, legacy high-major term restored, octal read as decimal, instances
+  counted as rows, processes counted as rows, group key without the device,
+  `ParseDocument` error returning rows, empty table accepted, unknown type
+  accepted, UID dedup disabled, 64-bit UID range, UID sort disabled.

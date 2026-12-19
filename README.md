@@ -344,6 +344,16 @@ Zero third-party dependencies: the build needs nothing but a Go toolchain.
 - **It says nothing on non-Linux platforms.** There is no inotify there, so there
   is no answer; the command refuses instead of printing zeroes.
 
+## Tests
+
+`make test` runs the unit and real-`/proc` tests with zero skips, and `make
+race` runs them under the race detector. `make fuzz` runs every `Fuzz*` target
+for `FUZZTIME` (default 20s). The seed corpora under `testdata/fuzz/` are
+committed, so `make test` also replays every seed without `-fuzz`. Property
+tests cover the device-encoding round trip, mountinfo octal escapes, group
+counts and the UID list; [`docs/design.md`](docs/design.md) §2.15 records what
+they cover and what they do not claim.
+
 ## Documentation
 
 - [`docs/design.md`](docs/design.md) — the decisions, the measurements they came
