@@ -119,3 +119,49 @@ func TestDuplicateFieldIsAnError(t *testing.T) {
 		t.Fatal("duplicate field accepted")
 	}
 }
+
+// TestParseErrorNeverReturnsPartialWatches: a fdinfo file with three watches
+// where the second line is broken must fail as a whole. Returning the first
+// watch with the error would be the dangerous shape: a caller that renders or
+// sums what it got would understate how many watches the process holds.
+func TestParseErrorNeverReturnsPartialWatches(t *testing.T) {
+	text := "inotify wd:1 ino:100 sdev:4f mask:1 ignored_mask:0\n" +
+		"inotify wd:2 ino:200 sdev:4f ignored_mask:0\n" +
+		"inotify wd:3 ino:300 sdev:4f mask:1 ignored_mask:0\n"
+	inst, err := Parse(6, text)
+	if err == nil {
+		t.Fatal("a file whose second watch line has no mask was accepted")
+	}
+	if len(inst.Watches) != 0 || inst.FD != 0 {
+		t.Fatalf("failed parse returned a partial instance %+v; want the zero value", inst)
+	}
+	if !strings.Contains(err.Error(), "line 2") {
+		t.Fatalf("error = %q, want it to name line 2", err)
+	}
+}
+
+// TestNonWatchLinesAreIgnoredWithoutBecomingWatches: only lines beginning
+// with "inotify " are watch rows. A bare word "inotify", another prefix such as
+// "inotify-ish", and the usual pos/flags/mnt_id lines must neither error nor
+// produce a watch. Reverse of the malformed-line rule: rejecting these would
+// call a readable fdinfo unreadable, and accepting them as watches would invent
+// usage.
+func TestNonWatchLinesAreIgnoredWithoutBecomingWatches(t *testing.T) {
+	text := "pos:\t0\n" +
+		"flags:\t02000000\n" +
+		"inotify\n" +
+		"inotify \n" +
+		"inotify-ish wd:1 ino:1 sdev:1 mask:1\n" +
+		"INOTIFY wd:1 ino:1 sdev:1 mask:1\n" +
+		"inotify wd:2 ino:200 sdev:4f mask:1 ignored_mask:0\n"
+	inst, err := Parse(3, text)
+	if err != nil {
+		t.Fatalf("Parse rejected lines that are not watch rows: %v", err)
+	}
+	if len(inst.Watches) != 1 {
+		t.Fatalf("watches = %d, want only the one real inotify line", len(inst.Watches))
+	}
+	if inst.Watches[0].WD != 2 {
+		t.Fatalf("the kept watch has wd %d, want 2", inst.Watches[0].WD)
+	}
+}

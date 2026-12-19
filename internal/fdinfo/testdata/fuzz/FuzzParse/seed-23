@@ -1,0 +1,2 @@
+go test fuzz v1
+string("inotify wd:1 ino:1 sdev:1 mask:1 ignored_mask:0\ninotify wd:2 ino:2 sdev:1 mask:bad\n")

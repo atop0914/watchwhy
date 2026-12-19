@@ -1,0 +1,2 @@
+go test fuzz v1
+string("inotify wd:1 ino:87460 sdev:4f mask:fff ignored_mask:0 fhandle-bytes:8 fhandle-type:1 f_handle:00ff\n")

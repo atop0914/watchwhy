@@ -1,0 +1,2 @@
+go test fuzz v1
+string("pos:\t0\nflags:\t02000000\n")
