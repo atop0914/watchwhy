@@ -176,7 +176,27 @@ FIX=(-proc "$PROC" -sys "$SYS")
 # ---------- 1. no arguments: the whole report against the real /proc ----------
 
 run_case "$TMP/noargs.out" "$TMP/noargs.err"
-expect_rc "no arguments: exit 0 on a whole report" 0
+# The no-argument command reads the ambient /proc. Where every process of the
+# caller's UID can be read the report is whole (exit 0). On GitHub's runner
+# three same-UID processes refuse fdinfo, so the same command correctly answers
+# "incomplete" (exit 3). Both are documented answers: what is asserted is that
+# the code is one of the two and that the body agrees with the code it printed.
+case "$RC" in
+0)
+	reject_re "no arguments: exit 0 and the report does not say incomplete" "$TMP/noargs.out" '^incomplete$'
+	;;
+3)
+	need_re "no arguments: exit 3 is disclosed as incomplete" "$TMP/noargs.out" '^incomplete$'
+	need_re "no arguments: incomplete names an unreadable pid" "$TMP/noargs.out" '^  pid [0-9]+ unreadable -> '
+	need_re "no arguments: says only the readable processes are accounted" "$TMP/noargs.out" '^none of the [0-9]+ processes we could read holds an inotify descriptor; .*could not be read'
+	reject_re "no arguments: a gapped report must not say no process holds one" "$TMP/noargs.out" '^no process of uid '
+	;;
+*)
+	dump "$TMP/noargs.out"
+	dump "$TMP/noargs.err"
+	fail "no arguments: exit $RC, want 0 (whole) or 3 (incomplete)"
+	;;
+esac
 need_re "no arguments: limits heading names the kernel directory" "$TMP/noargs.out" '^inotify limits[[:space:]]+/proc/sys/fs/inotify$'
 need_re "no arguments: all three limits are printed" "$TMP/noargs.out" '^  max_user_watches[[:space:]]+[0-9]+$'
 need_re "no arguments: environment section is printed" "$TMP/noargs.out" '^environment$'
@@ -187,7 +207,6 @@ need_re "no arguments: subject names the caller uid" "$TMP/noargs.out" "^subject
 need_re "no arguments: headroom section is printed" "$TMP/noargs.out" '^headroom$'
 reject_re "no arguments: unrequested -want section is absent" "$TMP/noargs.out" '^want$'
 reject_re "no arguments: unrequested -paths section is absent" "$TMP/noargs.out" '^paths$'
-reject_re "no arguments: a complete report does not say incomplete" "$TMP/noargs.out" '^incomplete$'
 
 # ---------- 2. -uid against the fixture ----------
 
