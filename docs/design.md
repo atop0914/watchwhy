@@ -934,13 +934,16 @@ fixture stays correct on the runner's `/tmp` (258:193) and not only on this
 machine's overlay (0:141) whose two encodings happen to coincide. The script
 needs bash, coreutils, grep, python3 (JSON is parsed) and Go; no network.
 
-It runs 126 checks in twelve groups, and passes in the `golang:1.25` container.
-Each case asserts the exact exit code, at least one required line, and — where
-an optimistic wrong answer is the danger — the line that must not appear:
+It runs 12 groups of checks — 125 assertions on a whole machine (root in the
+`golang:1.25` container), 128 when the ambient `/proc` has an unreadable
+same-UID process (GitHub's runner; also replayed locally under `nobody` with a
+`PR_SET_DUMPABLE=0` helper) — and passes in both shapes. Each case asserts the
+exact exit code, at least one required line, and — where an optimistic wrong
+answer is the danger — the line that must not appear:
 
 | group | what is asserted |
 |---|---|
-| no arguments | real `/proc`: exit 0, limits/environment/subject/headroom headings, all three limits printed, no `want`/`paths`/`incomplete` section |
+| no arguments | real `/proc`: exit 0 with no `incomplete` section, or exit 3 with an `incomplete` section naming an unreadable pid and saying only the readable processes were accounted; never `no process … holds` on a gapped table; headings and all three limits printed in both; no `want`/`paths` section |
 | `-uid` fixture | exit 0; headroom 125 of 128 and 65533 of 65536; rows for pid 100 (2/2) and 101 (1/1); pid 102 counted as other, not listed |
 | `-json` | parsed, not grepped: schema_version 1, uid, each limit `{value, error:null}`, ledger counts and holder order, empty lists `[]`, unrequested sections `null` |
 | unreadable limit | exit 3; JSON `value:null` with a non-empty error, readable limits stay numbers, headroom null; text says `unknown (` and `limit unreadable` |
@@ -960,14 +963,27 @@ forever (the mutation run sat at it for five minutes). `dump` now prints only a
 regular file, and `OUT` is `/dev/null` for the redirect cases, so a failing
 check can never hang.
 
+**What the first CI run found.** The GitHub runner's same-UID table is not
+whole: three processes (observed pids 1130, 1167, 1899 at 12:51Z) answer
+`permission denied` for `fdinfo`, so the no-argument command there correctly
+exits 3 with `incomplete`. The first rehearsal asserted exit 0 unconditionally,
+so `d8bf74c`, `8c06323` and `9865321` all failed CI at that single check.
+`979d4cb` changed the no-argument case from "expect 0" to "code and body must
+agree": exit 0 forbids `incomplete`; exit 3 requires `incomplete`, an
+`unreadable ->` line and the `none of the N processes we could read … could not
+be read` sentence, and forbids the whole-table sentence; any other code fails.
+`979d4cb` is green on CI, and the 3-branch was replayed locally under `nobody`
+with a `PR_SET_DUMPABLE=0` helper (128 checks). This is §2.4 ("same UID is not
+the same permission") happening to the rehearsal itself; the fix does not
+assert that any particular machine's table is whole.
+
 Boundaries of this gate: the fdinfo process table is written by the script (only
 the `-probe` case calls the kernel with a real `inotify_init1`/`add_watch`/
 `rm_watch`/`close`), so it is a command-level contract check, not a substitute
 for the real-`/proc` unit tests. The no-argument case reads the ambient `/proc`
-and expects exit 0; that holds in the two places it runs (root in the container
-and the GitHub runner user), and on a machine with an unreadable process of the
-same UID the tool's correct answer would be exit 3 — the rehearsal would then
-fail rather than pretend. Python3 is required so that JSON is parsed as JSON.
+and cannot be fixture-controlled: it takes the 0 branch in the container and the
+3 branch on the runner, and fails on any other code or on a body that
+contradicts its code. Python3 is required so that JSON is parsed as JSON.
 
 **Benchmarks.** `make bench` discovers every file with a `Benchmark*` function
 and runs `go test -run '^$' -bench . -benchmem -benchtime=200ms -count=1` over
@@ -1009,7 +1025,7 @@ raised until it measures the runner.
 | rehearsal JSON | Parse the output as JSON (python3) and check fields; never grep a JSON document. NDJSON is checked line by line; `null` versus `0`/`[]` is checked directly. |
 | rehearsal fixture | Use the caller's real UID so `-probe` runs the same-credential path; take device/inode from `stat(2)` and convert with the `KernelDev` 12:20 rule, never stat's raw number; real files under a temp dir; no network. |
 | rehearsal failure path | An evidence dump prints regular files only. `OUT` for the `/dev/full` cases is `/dev/null`, because reading a character device can block or never end; the script must fail, not hang. |
-| rehearsal boundary | The fixture process table is synthetic; only `-probe` makes real kernel calls. The no-argument case depends on the ambient `/proc` being whole for the caller's UID and must not be widened to accept an incomplete report silently. |
+| rehearsal boundary | The fixture process table is synthetic; only `-probe` makes real kernel calls. The no-argument case is the only one that reads the ambient `/proc`: it must accept a whole exit 0 or a disclosed incomplete exit 3 and require the body to agree with the code, never a third code and never a `no process … holds` sentence on a gapped table. |
 | benchmarks | Assert the fixture before `ResetTimer` and re-check a cheap invariant per iteration; a rejection path must never look fast. Fixed input, fixed `BENCHTIME`/`-count=1`, no CI threshold, no comparison against numbers measured another way. |
 | benchmark discovery | `make bench` runs only benchmarks (`-run '^$'`) and discovers targets from `^func Benchmark`; it prints `no benchmarks found` as an error rather than an empty success. |
 
@@ -1198,14 +1214,23 @@ raised until it measures the runner.
   1 s each — the SKIP=0, deps and docs gates all ran and passed. The short-SHA
   `actions/runs` 404 was a query bug (the filter wants the full SHA), not a
   permission failure. The workflow now also runs the README rehearsal
-  (`d8bf74c`).
-- The README was rehearsed as commands (`scripts/readme-rehearsal.sh`, 126
-  checks, all passing in the container): every documented exit code (0/1/2/3)
-  and section sentence was matched, and reverse assertions reject the wrong
-  optimistic answer — `-want fits` must not print `blocked`/`unknown`, blocked
-  must not print `fits`, a grant must not turn blocked into fits, a truncated
-  walk must not print `fits`, a truncated `-paths` search must not print
-  `direct`, usage errors must leave stdout empty, `-json` write failure on
+  (`d8bf74c`); `d8bf74c`, `8c06323` and `9865321` then failed CI at the
+  no-argument rehearsal assertion because the runner's `/proc` is not whole for
+  its user (§2.16); `979d4cb` fixed that check and is CI-success, as are
+  `9504c71` and `444d7ac`.
+- The README was rehearsed as commands (`scripts/readme-rehearsal.sh`): 125
+  checks as root in the container, 128 when the ambient `/proc` has an
+  unreadable same-UID process (GitHub's runner; replayed locally under `nobody`
+  with a `PR_SET_DUMPABLE=0` helper), all passing. The first CI run failed the
+  no-argument check (exit 0 expected, the runner correctly answered exit 3 with
+  `incomplete` for three same-UID pids); `979d4cb` requires code and body to
+  agree instead — 0 forbids `incomplete`, 3 requires it with an unreadable pid
+  line and forbids `no process … holds`. Every other documented exit code
+  (0/1/2/3) and section sentence is matched, and reverse assertions reject the
+  wrong optimistic answer — `-want fits` must not print `blocked`/`unknown`,
+  blocked must not print `fits`, a grant must not turn blocked into fits, a
+  truncated walk must not print `fits`, a truncated `-paths` search must not
+  print `direct`, usage errors must leave stdout empty, `-json` write failure on
   `/dev/full` must exit 3. Byte-level promises are compared with `cmp`: the
   ledger section with and without `-probe`, and one-distinct-UID `-uids` against
   `-uid` and against `-json`. JSON and NDJSON are parsed and checked field by

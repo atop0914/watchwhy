@@ -363,10 +363,11 @@ recorded in [`docs/design.md`](docs/design.md) §2.16.
 
 `bash scripts/readme-rehearsal.sh` runs the commands from this README against a
 fixture process table and limit directory (plus one no-argument run against the
-real `/proc`) and asserts each documented exit code, the sentences of the
-answer, and the lines that must not appear. It needs bash, python3 (JSON is
-parsed, not grepped) and a Go toolchain, uses no network, and is run by CI in
-the test job.
+real `/proc`, where it accepts the documented whole exit 0 or disclosed
+incomplete exit 3 and requires the body to agree with the code) and asserts each
+documented exit code, the sentences of the answer, and the lines that must not
+appear. It needs bash, python3 (JSON is parsed, not grepped) and a Go toolchain,
+uses no network, and is run by CI in the test job.
 
 ## Documentation
 
