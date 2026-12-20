@@ -37,5 +37,7 @@ jobs:
         run: make deps-check
       - name: Docs schema gate
         run: make docs-check
+      - name: README rehearsal
+        run: bash scripts/readme-rehearsal.sh
       - name: Cross-compile
         run: make build-check
