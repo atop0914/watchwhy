@@ -8,7 +8,7 @@ PKG := ./cmd/$(BIN)
 # report on somebody's laptop.
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64
 
-.PHONY: all fmt fmt-check vet test race lint deps-check build build-check docs-check fuzz check clean
+.PHONY: all fmt fmt-check vet test race lint deps-check build build-check docs-check fuzz bench check clean
 
 all: fmt-check vet test
 
@@ -85,6 +85,19 @@ fuzz:
 		done; \
 	done; \
 	if [ "$$found" = 0 ]; then echo "fuzz: no Fuzz targets found"; exit 1; fi
+
+# Benchmarks are a development measurement, not a gate: a shared CI runner
+# cannot tell a real regression from a noisy neighbour, and a wall-clock
+# threshold in CI gets lowered until it only measures the runner. Every
+# Benchmark* asserts its input parses to the expected shape before the timer
+# starts, so a rejected fixture cannot be timed as a fast one. Discovered the
+# same way as fuzz targets; run them with a fixed BENCHTIME and -count=1.
+BENCHTIME ?= 200ms
+bench:
+	@set -e; pkgs=$$(grep -rlE '^func Benchmark[A-Za-z0-9_]+' --include='*_test.go' \
+		--exclude-dir=.git --exclude-dir=.cache --exclude-dir=bin . | xargs -n1 dirname | sort -u); \
+	if [ -z "$$pkgs" ]; then echo "bench: no benchmarks found"; exit 1; fi; \
+	$(GO) test -run '^$$' -bench . -benchmem -benchtime=$(BENCHTIME) -count=1 $$pkgs
 
 check: fmt-check vet deps-check build-check docs-check test
 
