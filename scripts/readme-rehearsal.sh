@@ -37,6 +37,9 @@ ok() {
 }
 
 dump() {
+	# Only a regular file can be printed as evidence: OUT is /dev/null for the
+	# /dev/full cases, and cat on a character device never ends.
+	[ -f "$1" ] || return 0
 	printf -- '--- %s ---\n' "$1" >&2
 	cat "$1" >&2
 }
@@ -490,7 +493,7 @@ set +e
 RC=$?
 set -e
 ERR=$TMP/full_json.err
-OUT=/dev/full
+OUT=/dev/null
 expect_rc "-json to /dev/full: exit 3" 3
 need_f "-json to /dev/full: names the failed JSON write" "$TMP/full_json.err" "write JSON report"
 
@@ -499,6 +502,7 @@ set +e
 RC=$?
 set -e
 ERR=$TMP/full_text.err
+OUT=/dev/null
 expect_rc "text report to /dev/full: exit 3" 3
 need_f "text report to /dev/full: reports the write failure on stderr" "$TMP/full_text.err" "watchwhy: write "
 
