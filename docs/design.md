@@ -889,6 +889,130 @@ instance and every instance belongs to one process, so the three counts can
 never invert. Letting any of them be computed from another number turns a
 grouping bug silently into a plausible-looking count.
 
+### 2.16 CI read back through the API, the README replayed, and five benchmarks
+
+Day 11 added no user-visible feature. It added three kinds of evidence that the
+things already shipped are what the README says they are: CI read back from
+GitHub rather than inferred from the workflow file, the README commands run as
+commands, and the hot paths measured with fixed inputs.
+
+**CI, per commit.** Read on 2026-12-20 with
+`gh api repos/atop0914/watchwhy/commits/<sha>/check-runs` and the run's jobs
+endpoint (`actions/runs/<id>/jobs`). All five Day 10 commits have one check-run
+`test`, `completed/success`:
+
+| commit | duration |
+|---|---|
+| `fafbd06` | 52 s |
+| `fc6e333` | 70 s |
+| `fc1a6c0` | 71 s |
+| `6f84758` | 65 s |
+| `f591c2b` | 77 s |
+
+Steps of `f591c2b` (run `50489242511`, job 12:47:56Z → 12:49:13Z): checkout 1 s,
+setup-go 3 s, formatting <1 s, golangci-lint-action 20 s, `go vet` + `go test
+-v` 6 s, the SKIP=0 gate <1 s, `-race` 16 s, `deps-check` <1 s, `docs-check`
+<1 s, five-platform cross-compile 26 s, post steps ~3 s. Every gate is listed
+in the job's steps, not only in the YAML — a green check-run by itself says
+"success", not which commands ran.
+
+One querying trap, recorded because it looks like a permissions problem and is
+not: `actions/runs?head_sha=<short-sha>` returns an empty list (the filter
+matches the full 40-character SHA), and an empty run id turns the jobs URL into
+`/actions/runs//jobs`, which answers 404. The token could read both endpoints;
+the SHA was the bug.
+
+**README rehearsal.** `scripts/readme-rehearsal.sh` builds the binary from the
+tree and creates a fixture under `mktemp -d`: a process table with three
+processes of the caller's real UID (pid 100 holds two instances, both watching
+one real file; pid 101 holds one instance watching the same file; pid 102 holds
+one plain descriptor), a process of another UID watching a second real file, a
+limit directory `65536 / 128 / 16384`, and a second limit directory with
+`max_user_watches` missing. The watched device number is computed from
+`stat(2)` with the same 12:20 conversion `procscan.KernelDev` performs, so the
+fixture stays correct on the runner's `/tmp` (258:193) and not only on this
+machine's overlay (0:141) whose two encodings happen to coincide. The script
+needs bash, coreutils, grep, python3 (JSON is parsed) and Go; no network.
+
+It runs 126 checks in twelve groups, and passes in the `golang:1.25` container.
+Each case asserts the exact exit code, at least one required line, and — where
+an optimistic wrong answer is the danger — the line that must not appear:
+
+| group | what is asserted |
+|---|---|
+| no arguments | real `/proc`: exit 0, limits/environment/subject/headroom headings, all three limits printed, no `want`/`paths`/`incomplete` section |
+| `-uid` fixture | exit 0; headroom 125 of 128 and 65533 of 65536; rows for pid 100 (2/2) and 101 (1/1); pid 102 counted as other, not listed |
+| `-json` | parsed, not grepped: schema_version 1, uid, each limit `{value, error:null}`, ledger counts and holder order, empty lists `[]`, unrequested sections `null` |
+| unreadable limit | exit 3; JSON `value:null` with a non-empty error, readable limits stay numbers, headroom null; text says `unknown (` and `limit unreadable` |
+| `-uids` | unordered duplicates collapse to two ascending `===== uid N =====` sections with their own numbers; one distinct UID is byte-identical to `-uid` and to `-json` (cmp) |
+| `-json -uids` | exactly two lines, each a complete nine-key document ascending by uid, equal to the single-UID object; not a JSON array |
+| `-want` | fits (exit 0, no blocked/unknown sentence); blocked (exit 1, 3 hits, no fits); blocked stays blocked under `-min-watches 5` with hidden rows disclosed and totals still 3; truncated walk unknown (exit 3, budget sentence, no fits); unreadable limit unknown (exit 3, no fits) |
+| `-probe` | granted on a real file; ledger section byte-identical with and without the trial; on a watched path stays blocked (exit 1) even though the kernel granted; three misuses (two uids, another uid, no `-want`) exit 2 with empty stdout |
+| `-paths` | searched root named, 3 entries read (the root directory itself is an entry), one `direct` name, no `symlink`, not incomplete; `-paths-budget 1` exits 3 with the budget sentence and no direct name |
+| `-by-path` | `watches 3, instances 3, processes 2`, `name … (direct)`, three holder rows; `-min-watches 5` leaves the group counts alone; alone exits 2 with empty stdout |
+| usage errors | `-uid` + `-uids` and a malformed `-uids` both exit 2 with empty stdout and a reason |
+| `/dev/full`, `-min-watches` | JSON write failure exits 3 with `write JSON report`, text write failure exits 3 with `watchwhy: write`; `-min-watches 2` hides pid 101, discloses 1 hidden row, totals and headroom unchanged |
+
+No README sentence was contradicted by the actual output. One script bug was
+found by its own mutation run: on a failing `/dev/full` check the evidence dump
+ran `cat "$OUT"` where `OUT` was the character device, which reads zeroes
+forever (the mutation run sat at it for five minutes). `dump` now prints only a
+regular file, and `OUT` is `/dev/null` for the redirect cases, so a failing
+check can never hang.
+
+Boundaries of this gate: the fdinfo process table is written by the script (only
+the `-probe` case calls the kernel with a real `inotify_init1`/`add_watch`/
+`rm_watch`/`close`), so it is a command-level contract check, not a substitute
+for the real-`/proc` unit tests. The no-argument case reads the ambient `/proc`
+and expects exit 0; that holds in the two places it runs (root in the container
+and the GitHub runner user), and on a machine with an unreadable process of the
+same UID the tool's correct answer would be exit 3 — the rehearsal would then
+fail rather than pretend. Python3 is required so that JSON is parsed as JSON.
+
+**Benchmarks.** `make bench` discovers every file with a `Benchmark*` function
+and runs `go test -run '^$' -bench . -benchmem -benchtime=200ms -count=1` over
+them. Measured in the `golang:1.25` container on 2026-12-20 (container-reported
+CPU: 11th Gen Intel Core i7-11700 @ 2.50GHz, linux/amd64, one run):
+
+| benchmark | fixture | ns/op | B/op | allocs/op |
+|---|---|---|---|---|
+| `BenchmarkParse/1-watch` | one fdinfo watch line | 447.1 | 160 | 3 |
+| `BenchmarkParse/64-watch` | 64 watch lines | 24,521 | 11,360 | 72 |
+| `BenchmarkScan` | 64 processes, 2 inotify + 2 plain fds each, 128 watches | 2,353,335 | 405,518 | 4,565 |
+| `BenchmarkMountInfo` | 64 mountinfo lines with `\040` escapes | 17,192 | 16,112 | 200 |
+| `BenchmarkBuild` | one full `-json` document with every section requested | 860.0 | 1,096 | 27 |
+
+Each benchmark asserts its fixture's shape before `ResetTimer` (parsed watch
+count and field values, complete scan with exact process/instance/watch counts
+and a non-`?` comm, 64 unescaped mount points, non-nil JSON sections with
+expected counts) and re-checks a cheap invariant on every iteration, so an
+implementation that rejects the input cannot score as the fastest row. That
+precondition is load-bearing: mutant M10 made `fdinfo.Parse` return an empty
+instance with no error — the fastest possible "successful" parse — and
+`BenchmarkParse/1-watch` failed with `--- FAIL` before the timer.
+
+What these numbers do not claim: they are one machine, one run, no CPU or heap
+profiles; there are no earlier same-method numbers, so no comparison over time
+is made. `BenchmarkParse/64-watch` costing ~55× the one-watch case for 64× the
+lines is consistent with allocating a map and splitting fields per line, not a
+claimed regression. No benchmark is a CI gate: a shared runner cannot separate
+a regression from a noisy neighbour, and a wall-clock threshold tends to be
+raised until it measures the runner.
+
+### 3.16 Rules the CI review, rehearsal and benchmarks enforce
+
+| subject | rule |
+|---|---|
+| CI review | Read check-runs and the job's steps for each commit by **full SHA** through the API; a YAML reading is not evidence that a step ran. `actions/runs?head_sha=` takes the 40-character SHA. A commit that has no check-run is unverified, not green; green on a later commit does not cover an unpushed local commit. |
+| rehearsal exit codes | Every case asserts the exact documented code (0/1/2/3). Exit 0 alone is never enough: a required sentence must also be present, and where an optimistic claim is the failure mode the forbidden sentence is rejected. |
+| rehearsal bytes | Where the README promises bytes — one distinct UID under `-uids`, and the ledger around `-probe` — compare bytes (`cmp`), not a field. |
+| rehearsal JSON | Parse the output as JSON (python3) and check fields; never grep a JSON document. NDJSON is checked line by line; `null` versus `0`/`[]` is checked directly. |
+| rehearsal fixture | Use the caller's real UID so `-probe` runs the same-credential path; take device/inode from `stat(2)` and convert with the `KernelDev` 12:20 rule, never stat's raw number; real files under a temp dir; no network. |
+| rehearsal failure path | An evidence dump prints regular files only. `OUT` for the `/dev/full` cases is `/dev/null`, because reading a character device can block or never end; the script must fail, not hang. |
+| rehearsal boundary | The fixture process table is synthetic; only `-probe` makes real kernel calls. The no-argument case depends on the ambient `/proc` being whole for the caller's UID and must not be widened to accept an incomplete report silently. |
+| benchmarks | Assert the fixture before `ResetTimer` and re-check a cheap invariant per iteration; a rejection path must never look fast. Fixed input, fixed `BENCHTIME`/`-count=1`, no CI threshold, no comparison against numbers measured another way. |
+| benchmark discovery | `make bench` runs only benchmarks (`-run '^$'`) and discovers targets from `^func Benchmark`; it prints `no benchmarks found` as an error rather than an empty success. |
+
 ## 4. What this tool refuses to do
 
 - **Raise limits.** No sysctl advice, no writes to `/proc/sys`. The tool explains;
@@ -1067,3 +1191,49 @@ grouping bug silently into a plausible-looking count.
   counted as rows, processes counted as rows, group key without the device,
   `ParseDocument` error returning rows, empty table accepted, unknown type
   accepted, UID dedup disabled, 64-bit UID range, UID sort disabled.
+- Day 11 read CI back through the API rather than the YAML: all five Day 10
+  commits (`fafbd06`…`f591c2b`) have a `test` check-run `completed/success`
+  (52 s, 70 s, 71 s, 65 s, 77 s). Steps of `f591c2b` (run `50489242511`): lint
+  20 s, vet+test 6 s, race 16 s, cross-compile 26 s, the remaining gates under
+  1 s each — the SKIP=0, deps and docs gates all ran and passed. The short-SHA
+  `actions/runs` 404 was a query bug (the filter wants the full SHA), not a
+  permission failure. The workflow now also runs the README rehearsal
+  (`d8bf74c`).
+- The README was rehearsed as commands (`scripts/readme-rehearsal.sh`, 126
+  checks, all passing in the container): every documented exit code (0/1/2/3)
+  and section sentence was matched, and reverse assertions reject the wrong
+  optimistic answer — `-want fits` must not print `blocked`/`unknown`, blocked
+  must not print `fits`, a grant must not turn blocked into fits, a truncated
+  walk must not print `fits`, a truncated `-paths` search must not print
+  `direct`, usage errors must leave stdout empty, `-json` write failure on
+  `/dev/full` must exit 3. Byte-level promises are compared with `cmp`: the
+  ledger section with and without `-probe`, and one-distinct-UID `-uids` against
+  `-uid` and against `-json`. JSON and NDJSON are parsed and checked field by
+  field (`null` versus `0`/`[]`, nine keys per line, batch line equal to the
+  single-UID document). No README claim was contradicted. The script found one
+  of its own bugs under mutation: its failure dump ran `cat /dev/full`, which
+  never ends; `dump` now prints only regular files and `OUT` is `/dev/null` for
+  those cases.
+- Benchmarks (container Go 1.25, host CPU reported as i7-11700, 200 ms,
+  `-count=1`): `fdinfo.Parse` 447 ns/op for 1 watch and 24.5 µs/op for 64
+  watches (3 and 72 allocs); `procscan.Scan` 2.35 ms for 64 processes / 128
+  instances / 256 descriptors (4565 allocs); `mountPoints` 17.2 µs for 64
+  escaped lines; `jsonreport.Build` 860 ns for a full document with every
+  section. Preconditions pin the fixture shape before the timer and re-check an
+  invariant each iteration; mutant M10 (`Parse` returning an empty instance
+  with no error) failed `BenchmarkParse/1-watch` with `--- FAIL`, proving the
+  precondition catches the fastest "successful" wrong answer. Benchmarks are
+  not a CI gate and make no over-time comparison.
+- Day 11 mutation run (`day11_mutants.sh`, 10 mutants) killed all ten with
+  `--- FAIL` in the targeted check: M1 ignored JSON write failure
+  (`TestJSONWriteFailureDoesNotExitZero`), M2 accepted `-probe` with several
+  UIDs, M3 accepted `-probe` for another UID, M4 dropped used counts from
+  headroom, M5 hid a holder exactly on the `-min-watches` threshold, M6 removed
+  multi-UID headings, M7 encoded an unreadable limit as value 0 instead of
+  `null`, M8 removed the real-UID filter from the scan, M9 stopped treating a
+  truncated walk as `unknown` for `-want`, M10 broke the `fdinfo.Parse`
+  benchmark precondition. For M1–M9 the README rehearsal was also run on the
+  same mutated tree; it exited 1 at the corresponding check every time, so the
+  command-level gate is load-bearing alongside the unit tests. The first M1 run
+  hung for five minutes on the script bug above — fixed the same day and
+  re-run.

@@ -354,6 +354,20 @@ tests cover the device-encoding round trip, mountinfo octal escapes, group
 counts and the UID list; [`docs/design.md`](docs/design.md) §2.15 records what
 they cover and what they do not claim.
 
+`make bench` runs every `Benchmark*` target (fdinfo parsing, the `/proc` walk,
+mountinfo parsing and JSON building) with `BENCHTIME` (default 200ms) and
+`-count=1`. Each benchmark asserts its fixture parses to the expected shape
+before the timer starts, so a rejected input cannot be timed as a fast path;
+benchmarks are a development measurement, not a CI gate, and the numbers are
+recorded in [`docs/design.md`](docs/design.md) §2.16.
+
+`bash scripts/readme-rehearsal.sh` runs the commands from this README against a
+fixture process table and limit directory (plus one no-argument run against the
+real `/proc`) and asserts each documented exit code, the sentences of the
+answer, and the lines that must not appear. It needs bash, python3 (JSON is
+parsed, not grepped) and a Go toolchain, uses no network, and is run by CI in
+the test job.
+
 ## Documentation
 
 - [`docs/design.md`](docs/design.md) — the decisions, the measurements they came
