@@ -58,6 +58,12 @@ type options struct {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	// The one positional word accepted is the version subcommand, and only
+	// when it is the whole argument list; every other positional argument is
+	// still a usage error below.
+	if isVersionRequest(args) {
+		return runVersion(stdout, stderr)
+	}
 	fs := flag.NewFlagSet("watchwhy", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	uid := fs.Int("uid", os.Getuid(), "the UID whose inotify budget to explain (default: yours)")
