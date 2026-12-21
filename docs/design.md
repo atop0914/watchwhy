@@ -1029,6 +1029,42 @@ raised until it measures the runner.
 | benchmarks | Assert the fixture before `ResetTimer` and re-check a cheap invariant per iteration; a rejection path must never look fast. Fixed input, fixed `BENCHTIME`/`-count=1`, no CI threshold, no comparison against numbers measured another way. |
 | benchmark discovery | `make bench` runs only benchmarks (`-run '^$'`) and discovers targets from `^func Benchmark`; it prints `no benchmarks found` as an error rather than an empty success. |
 
+### 2.17 What a version line can be built from
+
+Two sources, observed, not assumed:
+
+- `go install github.com/atop0914/watchwhy/cmd/watchwhy@v1.0.0` builds through
+  the Go toolchain, which never runs this repository's Makefile. Its
+  `debug.ReadBuildInfo` records `Main.Version = v1.0.0` because the module was
+  fetched at that tag.
+- A plain `go build` in a checkout at a tagged commit is stamped by Go 1.24+
+  with the VCS tag too; the same build on an untagged or dirty tree is recorded
+  as a pseudo-version (`v0.0.0-<time>-<rev>`, `+dirty` appended). In the
+  container, `make build` at `82b8864` with a dirty tree and the Makefile's
+  default injection `dev` printed `watchwhy v0.0.0-20261220125625-82b8864a4929+dirty`:
+  the recorded value is what answers when the injection is the sentinel.
+- `make build` on a clean tag passes `VERSION=$(git describe --tags --exact-match)`
+  (`v1.0.0`) through `-ldflags -X .../internal/version.Version=...`, and that
+  injected value is used before the recorded one.
+
+`watchwhy version` prints exactly `watchwhy <version>`. Commit and date are not
+part of that line, so there is no second place that decides how many
+characters of a commit hash a user sees; a decision that only exists in two
+places is one that will disagree with itself at the worst moment.
+
+### 3.17 Rules the version command and the release-day gate enforce
+
+| subject | rule |
+|---|---|
+| version sources | Injected `Version` first, unless it is `""` or the sentinel `dev`; otherwise the recorded `debug.ReadBuildInfo().Main.Version` when it is neither empty nor `(devel)`; otherwise `dev`. A build that can say neither never invents a number. |
+| `dev` injection | Deliberately falls through to the recorded value: at a tag Go 1.24+ stamps the tag into the main module version, so injecting `dev` over a release still reports the tag. A mutation test of the injection must therefore inject a *different* version number, never `dev`. |
+| one spelling | A bare numeric version `1.0.0` is normalised once to `v1.0.0`; a `v`-prefixed tag, a pseudo-version and a non-numeric word (`9p`) are left alone. The tag, CHANGELOG and `watchwhy version` compare equal strings. |
+| subcommand shape | `version` is accepted only as the entire argument list. `watchwhy version extra`, `watchwhy -json version` and `watchwhy -version` are usage errors (exit 2, empty stdout); every other positional argument is still a usage error. |
+| write failure | A failed write of the version line exits 3 with the error on stderr, never 0 with a truncated line. |
+| release gate | `scripts/release-check.sh` (7 assertions): clean worktree; HEAD is an annotated tag; CHANGELOG's first `##` section starts with that tag; `make build` with no `VERSION` reports `watchwhy <tag>`; an unstamped `go build -buildvcs=false` does not; the tag tree contains `CHANGELOG.md` and `README.md`; `dev`, `main` and the tag's commit are one commit. Each failure prints the value it saw and exits non-zero. |
+| gate testing | Not in CI: before a tag exists the gate is supposed to fail. Mutation cases clone the tree, commit the fault, move `main`, force-retag annotated `v1.0.0` with an identity set, and are killed only when the *named* assertion's `FAIL` line appears (a failure by another assertion does not count). |
+| release verification | The release-day claim is the user's command, not the build: `go install ...@v1.0.0` followed by running the installed binary's `version` (and one README command); tag/Release/main/dev alignment read back with `git ls-remote`. |
+
 ## 4. What this tool refuses to do
 
 - **Raise limits.** No sysctl advice, no writes to `/proc/sys`. The tool explains;
@@ -1262,3 +1298,19 @@ raised until it measures the runner.
   command-level gate is load-bearing alongside the unit tests. The first M1 run
   hung for five minutes on the script bug above — fixed the same day and
   re-run.
+- Day 12 (release identity): `internal/version` plus `cmd/watchwhy/version.go`
+  and 26 new PASS lines (415 PASS / 0 SKIP / 0 FAIL, 208 top-level test
+  functions); `-race` clean, `-count=5`, lint 0 issues, deps=0, build-check 5
+  platforms, `make docs-check` PASS line; rehearse command `watchwhy version`
+  added 9 checks (134 total as root in the container). The version package
+  table covers both sources, the `dev` sentinel, normalisation, pseudo-version
+  and `(devel)`; the CLI tests cover extra arguments, `-json version`,
+  `-version` and a failing writer.
+- `scripts/release-check.sh` was exercised on a fresh clone of this tree with
+  an annotated local `v1.0.0` and `main == dev`: baseline printed
+  `release-check: 7 assertion(s) passed`. Six release-day mutants
+  (`day12_mutants.sh`) each exited 1 at the named assertion: M1 no tag (`HEAD
+  is a tag`), M2 dirty worktree, M3 CHANGELOG top changed to `v1.0.1` with the
+  commit moved and the tag forced, M4 Makefile injecting `v9.9.9` instead of
+  the tag, M5 lightweight tag, M6 `main` one commit behind `dev`. M4 injects a
+  different version number, not `dev`, for the reason in §3.17.
