@@ -1,5 +1,5 @@
 #!/bin/sh
-# The release-day gate: six assertions that only a release day can get wrong.
+# The release-day gate: seven assertions that only a release day can get wrong.
 #
 # Every other gate in this repository asks "does the code work?". On a release
 # day the question is different: "is the thing a user will install the thing I
@@ -16,10 +16,11 @@
 #   3. a CHANGELOG whose first section is not this version - the notes describe
 #      a different release than the tag;
 #   4. a binary built by the Makefile that cannot say which version it is - the
-#      one check that has to be made on the artifact rather than the source,
-#      plus its reverse: an unstamped build must not claim the release either;
-#   5. the tag missing the files a release is read through (CHANGELOG, README);
-#   6. dev and main on different commits, or the tag not on that commit - two
+#      one check that has to be made on the artifact rather than the source;
+#   5. the reverse: an unstamped build that still names the release means the
+#      number is a literal in the source and every build would wear it;
+#   6. the tag missing the files a release is read through (CHANGELOG, README);
+#   7. dev and main on different commits, or the tag not on that commit - two
 #      answers to "what is released".
 #
 # Every failure prints the value it saw; "FAIL" alone sends the reader back to
@@ -145,34 +146,38 @@ else
 			"the release build did not run: make build" \
 			"$(tail -n 5 "$tmpdir/build.log")"
 	fi
-	# The reverse direction: with no injected version and no VCS stamping, an
-	# unstamped build must not claim the release either. At a tagged commit a
-	# plain `go build` legitimately reports the tag (Go stamps the main
-	# module's version from VCS) - that is the second source internal/version
-	# documents, not a leak. So the "is the number a literal in the source"
-	# question can only be asked of a build told nothing by either source:
-	# -buildvcs=false removes the stamping, and no -ldflags removes the
-	# injection.
-	if go build -buildvcs=false -o "$tmpdir/plain" ./cmd/watchwhy >"$tmpdir/plain.log" 2>&1; then
-		plain=$("$tmpdir/plain" version 2>&1)
-		case "$plain" in
-		"watchwhy $tag")
-			bad "an unstamped build does not claim the release" \
-				"built with -buildvcs=false and no injected version, it still reports $tag" \
-				"so the number is a literal in the source, and every build would wear it"
-			;;
-		*)
-			ok "an unstamped build says $plain, not $tag"
-			;;
-		esac
-	else
-		bad "an unstamped build does not claim the release" \
-			"the unstamped build did not run" \
-			"$(tail -n 5 "$tmpdir/plain.log")"
-	fi
 fi
 
-# --- 5. the tag carries the release documents --------------------------------
+# --- 5. the reverse: an unstamped build --------------------------------------
+# The reverse direction of #4: with no injected version and no VCS stamping,
+# an unstamped build must not claim the release either. At a tagged commit a
+# plain `go build` legitimately reports the tag (Go stamps the main module's
+# version from VCS) - that is the second source internal/version documents,
+# not a leak. So the "is the number a literal in the source" question can only
+# be asked of a build told nothing by either source: -buildvcs=false removes
+# the stamping, and no -ldflags removes the injection.
+if [ -z "$tag" ]; then
+	bad "an unstamped build does not claim the release" \
+		"there is no tag, so there is no release number to claim"
+elif go build -buildvcs=false -o "$tmpdir/plain" ./cmd/watchwhy >"$tmpdir/plain.log" 2>&1; then
+	plain=$("$tmpdir/plain" version 2>&1)
+	case "$plain" in
+	"watchwhy $tag")
+		bad "an unstamped build does not claim the release" \
+			"built with -buildvcs=false and no injected version, it still reports $tag" \
+			"so the number is a literal in the source, and every build would wear it"
+		;;
+	*)
+		ok "an unstamped build says $plain, not $tag"
+		;;
+	esac
+else
+	bad "an unstamped build does not claim the release" \
+		"the unstamped build did not run" \
+		"$(tail -n 5 "$tmpdir/plain.log")"
+fi
+
+# --- 6. the tag carries the release documents --------------------------------
 if [ -z "$tag" ]; then
 	bad "the tag contains CHANGELOG.md and README.md" \
 		"there is no tag, so there is no tree to inspect"
@@ -191,7 +196,7 @@ else
 	fi
 fi
 
-# --- 6. the branches ---------------------------------------------------------
+# --- 7. the branches ---------------------------------------------------------
 dev=$(g rev-parse --verify --quiet dev 2>/dev/null || true)
 main=$(g rev-parse --verify --quiet main 2>/dev/null || true)
 tagcommit=""
