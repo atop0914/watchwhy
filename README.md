@@ -312,9 +312,21 @@ could not be opened.
 ## Install
 
 ```
-go install github.com/atop0914/watchwhy/cmd/watchwhy@latest
+go install github.com/atop0914/watchwhy/cmd/watchwhy@v1.0.0
 ```
 
+`@latest` follows the newest tag; `@v1.0.0` pins this release, and the examples
+in this README are v1.0.0's output. The binary can say what it is:
+
+```
+$ watchwhy version
+watchwhy v1.0.0
+```
+
+The version comes from the Makefile's linker injection when the release was
+built here, and otherwise from the module version the Go toolchain records in
+the binary (`go install` never runs this repository's Makefile); both spell one
+release the same way, and a build that can say neither reports `watchwhy dev`.
 Zero third-party dependencies: the build needs nothing but a Go toolchain.
 
 ## What it does not do
@@ -368,6 +380,13 @@ incomplete exit 3 and requires the body to agree with the code) and asserts each
 documented exit code, the sentences of the answer, and the lines that must not
 appear. It needs bash, python3 (JSON is parsed, not grepped) and a Go toolchain,
 uses no network, and is run by CI in the test job.
+
+`sh scripts/release-check.sh` (or `make release-check`) is the release-day
+gate, not part of CI: it asserts the worktree is clean, HEAD is an annotated
+`v1.0.0` tag, the CHANGELOG's first section is that version, the binary
+`make build` produces reports the tag (and an unstamped build does not), the
+tag carries `CHANGELOG.md` and `README.md`, and `dev`, `main` and the tag point
+at the same commit. It is expected to fail before a tag exists.
 
 ## Documentation
 
