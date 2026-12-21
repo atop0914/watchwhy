@@ -96,6 +96,37 @@ BIN=$TMP/watchwhy
 go build -o "$BIN" ./cmd/watchwhy
 echo "built $BIN"
 
+# ---------- 0. version: names the tool and its release ----------
+
+run_case "$TMP/version.out" "$TMP/version.err" version
+expect_rc "version: exit 0" 0
+need_re "version: one line names the tool and a version string" "$TMP/version.out" '^watchwhy (dev|v[0-9][^[:space:]]*)$'
+if [ "$(wc -l < "$TMP/version.out")" -eq 1 ] && [ ! -s "$TMP/version.err" ]; then
+	ok "version: exactly one line on stdout and nothing on stderr"
+else
+	dump "$TMP/version.out"
+	dump "$TMP/version.err"
+	fail "version: stdout should be one line and stderr empty"
+fi
+
+run_case "$TMP/version_extra.out" "$TMP/version_extra.err" version extra
+expect_rc "version with a second word: exit 2" 2
+if [ -s "$TMP/version_extra.out" ]; then
+	dump "$TMP/version_extra.out"
+	fail "version with a second word wrote to stdout"
+fi
+ok "version with a second word leaves stdout empty"
+need_f "version with a second word: names the unexpected argument" "$TMP/version_extra.err" 'unexpected argument "version"'
+
+run_case "$TMP/version_flag.out" "$TMP/version_flag.err" -version
+expect_rc "-version is not a flag: exit 2" 2
+if [ -s "$TMP/version_flag.out" ]; then
+	dump "$TMP/version_flag.out"
+	fail "-version wrote to stdout"
+fi
+ok "-version leaves stdout empty"
+need_f "-version: names the unknown flag" "$TMP/version_flag.err" "flag provided but not defined: -version"
+
 # ---------- fixture ----------
 #
 # The fixture is the same shape as the README's example: one process holding
